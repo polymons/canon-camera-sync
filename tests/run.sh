@@ -5,8 +5,11 @@
 # dependencies are bash, python3, curl and gphoto2. Run from anywhere:
 #
 #   ./tests/run.sh                 everything that needs no camera
-#   ./tests/run.sh --with-archive  also check the parser against the real
-#                                  photo archive named in config.yml
+#   ./tests/run.sh --with-archive  also run the GPS parser over every still in
+#                                  CAMERA_SYNC_DEST_DIR (environment or config)
+#
+# Set PROMTOOL_CONTAINER to a running container that has promtool to validate
+# the metrics file through it when promtool is not installed locally.
 #
 # The camera-facing tests use the script's own offline seam
 # (CAMERA_SYNC_GEO_FAKE_CARD), so the review runs end to end — classification,
@@ -63,6 +66,88 @@ else
 fi
 
 # ───────────────────────────────────────────────────────────────────────────────
+group "configuration loader"
+# One file exercising every rule, read by load-config.sh and by the watcher's own
+# parser. The two must agree: they read the same file on the same host.
+CFG="$WORK/loader.env"
+cat > "$CFG" <<'CFG'
+# a comment line
+
+CAMERA_SYNC_DEST_DIR=/srv/photos   # trailing comment
+CAMERA_SYNC_OWNER_USER=from-file
+CAMERA_SYNC_CCAPI_PASSWORD='p#ss word'
+CAMERA_SYNC_CCAPI_USER="u#1"
+export CAMERA_SYNC_MAC=AA-BB-CC-DD-EE-FF
+CAMERA_SYNC_DETECT_NAME=nik#on
+CAMERA_SYNC_TRANSPORT=   # empty value, then a comment
+CAMERA_SYNC_USB_PRODUCT_ID=32f9
+CAMERA_SYNC_USB_PRODUCT_ID=32d2
+CAMERA_SYNC_CCAPI_PORT=08080
+CAMERA_SYNC_TYPO=1
+CFG
+printf 'CAMERA_SYNC_DEST_DIR=/x\nnot a setting\n' > "$WORK/bad.env"
+printf "CAMERA_SYNC_CCAPI_PASSWORD='open\n" > "$WORK/badq.env"
+
+# cfg_get FILE VAR [NAME=VALUE...]: VAR after load_config and read_settings, in a
+# clean environment plus the given variables.
+cfg_get() {
+    local file="$1" var="$2"; shift 2
+    env -i PATH="$PATH" CAMERA_SYNC_CONFIG="$file" "$@" bash -c \
+        'source "$1"; load_config 2>/dev/null || { printf LOAD-FAILED; exit; }; read_settings; printf "%s" "${!2}"' \
+        _ "$ROOT/load-config.sh" "$var"
+}
+# watch_get FILE NAME: the same setting through canon-camera-watch.py's parser.
+watch_get() {
+    env -i PATH="$PATH" CAMERA_SYNC_CONFIG="$1" python3 -I -B - "$ROOT/canon-camera-watch.py" "$2" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("watch", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+try:
+    values = mod.load_config(mod.CONFIG)
+except ValueError:
+    print("LOAD-FAILED", end="")
+    sys.exit()
+print(mod.setting(sys.argv[2], values), end="")
+PY
+}
+
+ck "unquoted value, trailing comment dropped" "$(cfg_get "$CFG" DEST_BASE)"          "/srv/photos"
+ck "single quotes keep '#' and spaces"        "$(cfg_get "$CFG" CCAPI_PASSWORD)"     "p#ss word"
+ck "double quotes keep '#'"                   "$(cfg_get "$CFG" CCAPI_USER)"         "u#1"
+ck "'#' with no space before it is kept"      "$(cfg_get "$CFG" CAMERA_DETECT_NAME)" "nik#on"
+ck "export prefix accepted"                   "$(cfg_get "$CFG" CAMERA_MAC)"         "AA-BB-CC-DD-EE-FF"
+ck "the environment wins over the file" \
+   "$(cfg_get "$CFG" OWNER_USER CAMERA_SYNC_OWNER_USER=from-env)" "from-env"
+ck "an unset setting takes its default"       "$(cfg_get "$CFG" VENDOR_ID)"          "04a9"
+ck "an empty value before a comment is empty" "$(cfg_get "$CFG" TRANSPORT)"          "auto"
+ck "a name given twice takes the later value" "$(cfg_get "$CFG" PRODUCT_ID)"         "32d2"
+ck "the environment wins over a repeated name" \
+   "$(cfg_get "$CFG" PRODUCT_ID CAMERA_SYNC_USB_PRODUCT_ID=aaaa)" "aaaa"
+ck "a malformed line fails the load"          "$(cfg_get "$WORK/bad.env" DEST_BASE)" "LOAD-FAILED"
+ck "an unterminated quote fails the load"     "$(cfg_get "$WORK/badq.env" CCAPI_PASSWORD)" "LOAD-FAILED"
+ck "a named file that is missing fails"       "$(cfg_get "$WORK/missing.env" DEST_BASE)" "LOAD-FAILED"
+ck_contains "an unknown setting is reported" \
+   "$(env -i PATH="$PATH" CAMERA_SYNC_CONFIG="$CFG" bash -c 'source "$1"; load_config 2>&1 >/dev/null' _ "$ROOT/load-config.sh")" \
+   "unknown setting CAMERA_SYNC_TYPO"
+chk() {   # chk VAR [NAME=VALUE...]: VAR after check_settings on $CFG, or FAILED
+    local var="$1"; shift
+    env -i PATH="$PATH" CAMERA_SYNC_CONFIG="$CFG" CAMERA_SYNC_OWNER_USER="$(id -un)" "$@" bash -c \
+        'source "$1"; load_config 2>/dev/null; read_settings; check_settings 2>/dev/null || { printf FAILED; exit; }; printf "%s" "${!2}"' \
+        _ "$ROOT/load-config.sh" "$var"
+}
+ck "MAC normalised to lower-case colons"      "$(chk CAMERA_MAC)"                            "aa:bb:cc:dd:ee:ff"
+ck "a malformed MAC is refused"               "$(chk CAMERA_MAC CAMERA_SYNC_MAC=AA:BB:CC:DD:EE)" "FAILED"
+ck "a relative destination is refused"        "$(chk CAMERA_MAC CAMERA_SYNC_DEST_DIR=photos)" "FAILED"
+ck "the port's leading zero is decimal"       "$(chk CCAPI_PORT)"                            "8080"
+for k in CAMERA_SYNC_DEST_DIR CAMERA_SYNC_CCAPI_PASSWORD CAMERA_SYNC_CCAPI_USER CAMERA_SYNC_DETECT_NAME \
+         CAMERA_SYNC_MAC CAMERA_SYNC_TRANSPORT CAMERA_SYNC_USB_PRODUCT_ID; do
+    ck "watcher reads $k as load-config.sh does" "$(watch_get "$CFG" "$k")" "$(cfg_get "$CFG" "$k")"
+done
+ck "watcher refuses a malformed line too"     "$(watch_get "$WORK/bad.env" CAMERA_SYNC_DEST_DIR)" "LOAD-FAILED"
+ck "watcher refuses an unterminated quote too" "$(watch_get "$WORK/badq.env" CAMERA_SYNC_CCAPI_PASSWORD)" "LOAD-FAILED"
+
+# ───────────────────────────────────────────────────────────────────────────────
 group "has_gps / has_gps_batch"
 GPSLIB="$WORK/gps.sh"
 { sed -n '/^# ─── GPS coordinates ───/,/^has_gps_batch() {/p' "$SCRIPT"
@@ -73,7 +158,9 @@ source "$GPSLIB"
 
 # A minimal JPEG carrying a GPS IFD with real coordinates, and one whose GPS
 # IFD is present but empty — the state the body writes with the phone link down,
-# and the single distinction this whole feature turns on.
+# and the single distinction this whole feature turns on. Both were "taken" at
+# the same second, so they count as one shot before and after a GPS merge; the
+# third has coordinates but a different capture time, so it is another shot.
 python3 - "$WORK" <<'PY'
 import struct, sys, os
 out = sys.argv[1]
@@ -107,16 +194,22 @@ empty = [
     (0x09, 2, 2, b"V\x00\x00\x00"),
 ]
 
-def jpeg(gps_entries, payload):
-    gps = tiff(gps_entries, payload_at, payload)
-    # IFD0 with a single GPSInfo pointer at 0x8825
-    ifd0_at = 8
-    ifd0 = struct.pack("<H", 1) + struct.pack("<HHI", 0x8825, 4, 1, ) + b""
-    # build by hand: pointer value is the GPS IFD offset within the TIFF block
-    gps_off = 100
-    ifd0 = struct.pack("<H", 1) + struct.pack("<HHI", 0x8825, 4, 1) + struct.pack("<I", gps_off) + struct.pack("<I", 0)
+def jpeg(gps_entries, payload, taken=b"2026:09:04 12:00:00"):
+    # IFD0 with two pointers, 0x8769 to the Exif IFD and 0x8825 to the GPS IFD,
+    # laid out by hand: each value is an offset within the TIFF block.
+    ifd0_at, exif_off, taken_at, gps_off = 8, 40, 64, 100
+    ifd0 = (struct.pack("<H", 2)
+            + struct.pack("<HHI", 0x8769, 4, 1) + struct.pack("<I", exif_off)
+            + struct.pack("<HHI", 0x8825, 4, 1) + struct.pack("<I", gps_off)
+            + struct.pack("<I", 0))
+    # The Exif IFD holds only DateTimeOriginal (0x9003), ASCII, 20 bytes with
+    # its NUL. It is also the plain-text date exif_year_month files a photo by.
+    exif = (struct.pack("<H", 1) + struct.pack("<HHI", 0x9003, 2, 20)
+            + struct.pack("<I", taken_at) + struct.pack("<I", 0))
     head = b"II" + struct.pack("<HI", 42, ifd0_at)
     blob = head + ifd0
+    blob += b"\x00" * (exif_off - len(blob)) + exif
+    blob += b"\x00" * (taken_at - len(blob)) + taken + b"\x00"
     blob += b"\x00" * (gps_off - len(blob))
     inner = struct.pack("<H", len(gps_entries))
     for tag, typ, cnt, val in gps_entries:
@@ -125,14 +218,12 @@ def jpeg(gps_entries, payload):
     blob += inner
     blob += b"\x00" * (payload_at - len(blob))
     blob += payload
-    # A capture date in the plain ASCII form exif_year_month looks for. Without
-    # it a fetch has no month to file the file under and is discarded, which is
-    # correct behaviour but makes these fixtures untestable through that path.
     return (b"\xff\xd8\xff\xe1" + struct.pack(">H", len(blob) + 8) + b"Exif\x00\x00"
-            + blob + b"2026:09:04 12:00:00\x00" + b"\xff\xd9")
+            + blob + b"\xff\xd9")
 
 open(os.path.join(out, "gps.jpg"), "wb").write(jpeg(full, lat + lon))
 open(os.path.join(out, "nogps.jpg"), "wb").write(jpeg(empty, b""))
+open(os.path.join(out, "other.jpg"), "wb").write(jpeg(full, lat + lon, b"2026:09:20 08:30:00"))
 open(os.path.join(out, "junk.bin"), "wb").write(b"not an image at all" * 10)
 PY
 
@@ -162,6 +253,17 @@ head -c 262144 "$WORK/gps.jpg" > "$WORK/sniff.bin"
 a=$(has_gps "$WORK/gps.jpg") && ra=0 || ra=$?
 b=$(has_gps "$WORK/sniff.bin") && rb=0 || rb=$?
 ck "first 256 KiB gives the same verdict as the whole file" "$ra/$a" "$rb/$b"
+
+ck "capture time read from the Exif IFD"   "$(capture_time "$WORK/gps.jpg")" "2026:09:04 12:00:00"
+capture_time "$WORK/junk.bin" >/dev/null && rc=0 || rc=1
+ck "no capture time -> rc 1"               "$rc" "1"
+same_shot "$WORK/nogps.jpg" "$WORK/gps.jpg" && rc=0 || rc=1
+ck "a GPS merge is still the same shot"    "$rc" "0"
+same_shot "$WORK/nogps.jpg" "$WORK/other.jpg" && rc=0 || rc=1
+ck "a reused name is a different shot"     "$rc" "1"
+same_shot "$WORK/junk.bin" "$WORK/junk.bin" && rc=0 || rc=1
+ck "no capture time never matches"         "$rc" "1"
+ck "the sniff carries the capture time"    "$(capture_time "$WORK/sniff.bin")" "2026:09:04 12:00:00"
 
 # ───────────────────────────────────────────────────────────────────────────────
 group "json_file_info"
@@ -201,6 +303,10 @@ File:
   Size:          21004512 byte(s)
 OUT
 gphoto2() { cat "$FAKE_SHOW_INFO"; }
+# The real call goes through timeout(1), which cannot run a shell function, so
+# this stands in for it: drop the options and the limit, run the rest.
+USB_CALL_TIMEOUT=300
+timeout() { while [[ "$1" == -* ]]; do shift 2; done; shift; "$@"; }
 FAKE_SHOW_INFO="$WORK/showinfo.txt" geo_show_info_usb 1 2 >/dev/null
 ck "exact size for a JPG"          "${GEO_CARD_BYTES[IMG_7037.JPG]:-}" "7717483"
 ck "exact size for a CR3"          "${GEO_CARD_BYTES[_MG_7038.CR3]:-}" "21004512"
@@ -212,13 +318,40 @@ GEO_SHOW_INFO_BATCH=0
 FAKE_SHOW_INFO="$WORK/showinfo.txt" geo_show_info_usb 1 2 >/dev/null && rc=0 || rc=1
 ck "disabled by config reports failure" "$rc" "1"
 GEO_SHOW_INFO_BATCH=1
+unset -f gphoto2 timeout
+
+# ───────────────────────────────────────────────────────────────────────────────
+group "camera discovery: the watcher's address hint"
+# The run the watcher triggers may miss the reply to its own M-SEARCH; the
+# address the watcher saw stands in, but only once the neighbour table ties it
+# to the configured MAC.
+eval "$(sed -n '/^resolve_camera_ip() {/,/^}/p' "$SCRIPT")"
+ssdp_find_camera() { return 1; }
+mac_to_ip() { :; }
+prime_arp_cache() { :; }
+ping() { :; }
+NEIGH_MAC="aa:bb:cc:dd:ee:ff"
+ip() { echo "192.0.2.7 dev wlan0 lladdr ${NEIGH_MAC^^} REACHABLE"; }
+WATCH_HINT_FILE="$WORK/camera-ip"; CAMERA_MAC="aa:bb:cc:dd:ee:ff"; CAMERA_MAC_HEX="aabbccddeeff"
+echo 192.0.2.7 > "$WATCH_HINT_FILE"
+CAMERA_IP=""; CAMERA_SYNC_POLL=1 resolve_camera_ip && rc=0 || rc=1
+ck "a hint the neighbour table confirms is used" "$rc/$CAMERA_IP" "0/192.0.2.7"
+NEIGH_MAC="11:22:33:44:55:66"
+CAMERA_IP=""; CAMERA_SYNC_POLL=1 resolve_camera_ip && rc=0 || rc=1
+ck "a hint now held by another device is not"   "$rc/$CAMERA_IP" "1/"
+echo '192.0.2.7; reboot' > "$WATCH_HINT_FILE"; NEIGH_MAC="aa:bb:cc:dd:ee:ff"
+CAMERA_IP=""; CAMERA_SYNC_POLL=1 resolve_camera_ip && rc=0 || rc=1
+ck "anything but an address is ignored"         "$rc/$CAMERA_IP" "1/"
+unset -f resolve_camera_ip ssdp_find_camera mac_to_ip prime_arp_cache ping ip
 
 # ───────────────────────────────────────────────────────────────────────────────
 group "geotag ledger"
+eval "$(sed -n '/^geo_num() {/,/^}/p' "$SCRIPT")"
+ck "a budget with a leading zero is decimal" "$(CAMERA_SYNC_GEO_PROBE_FILES=08 geo_num CAMERA_SYNC_GEO_PROBE_FILES 5)" "8"
 LLIB="$WORK/ledger.sh"
 { sed -n '/^# ─── Geotag ledger ───/,/^LAST_DEST_DIR=""/p' "$SCRIPT" | head -n -2; } > "$LLIB"
 GEO_NAME=".geo"; GEO_DIR="$WORK/led"; GEO_LEDGER="$GEO_DIR/ledger.tsv"
-GEO_LEDGER_MAX_ROWS=20000; GEO_MODE=auto; GEO_MIN_INTERVAL=3600; GEO_REARM_PROBE_FILES=25
+REPORT_ONLY=""; GEO_MODE=auto; GEO_MIN_INTERVAL=3600; GEO_REARM_PROBE_FILES=25
 mkdir -p "$GEO_DIR"
 # shellcheck disable=SC1090
 source "$LLIB"
@@ -271,22 +404,14 @@ GEO_ROW=(); geo_ledger_load
 ck "a malformed row is dropped, its neighbours survive" "${#GEO_ROW[@]}" "2"
 ck "header still parsed alongside it" "$GEO_RANGE_CCAPI" "no"
 
-GEO_ROW=(); GEO_LEDGER_MAX_ROWS=2
-while read -r nm st ts; do
-    geo_row_read "$nm" || true; GR_CSTATE="$st"; GR_CHECKED="$ts"; geo_row_write "$nm"
-done <<'ROWS'
-K1.JPG settled 100
-K2.JPG offcard 50
-K3.JPG geotagged 10
-ROWS
-geo_ledger_save >/dev/null
-GEO_ROW=(); GEO_LEDGER_MAX_ROWS=20000; geo_ledger_load
-ck "over-cap ledger is trimmed to the cap"    "${#GEO_ROW[@]}" "2"
-ck "the re-derivable row is what got dropped" "${GEO_ROW[K2.JPG]+present}" ""
-ck "a row carrying a decision is kept"        "${GEO_ROW[K3.JPG]+present}" "present"
+REPORT_ONLY=plan; GEO_LEDGER_DIRTY=1; GEO_PREMISE=disproven
+cp "$GEO_LEDGER" "$WORK/ledger.before"
+geo_ledger_save
+ck "a report-only run never writes the ledger" "$(cmp -s "$GEO_LEDGER" "$WORK/ledger.before" && echo same)" "same"
+REPORT_ONLY=""; GEO_PREMISE=unknown
 
 now=$(date +%s)
-GEO_MODE=off;   geo_wants_run 1 && rc=0 || rc=1; ck "geo_review off -> no run" "$rc" "1"
+GEO_MODE=off;   geo_wants_run 1 && rc=0 || rc=1; ck "CAMERA_SYNC_GEO=off -> no run" "$rc" "1"
 GEO_MODE=force; geo_wants_run 1 && rc=0 || rc=1; ck "force -> run"             "$rc" "0"
 GEO_MODE=auto
 printf '#geo1\tpremise=proven\thits=1\tmisses=0\trange_ccapi=yes\trange_ts=0\tcursor=\tlast_pass_ts=%s\tupdated=1\n' "$now" > "$GEO_LEDGER"
@@ -303,19 +428,15 @@ group "geotag review, end to end"
 
 E2E="$WORK/e2e"
 mkdir -p "$E2E/bin" "$E2E/metrics"
-cp "$SCRIPT" "$E2E/bin/"
-cat > "$E2E/bin/config.yml" <<CFG
-dest_base: $E2E/archive
-owner_user: $(id -un)
-owner_group: $(id -gn)
-camera_vendor_id: "04a9"
-camera_product_id: "32f9"
-camera_detect_name: canon
-script_dir: $E2E/bin
-pre_delay_seconds: 0
-transport: ccapi
-camera_mac: "aa:bb:cc:dd:ee:ff"
-ccapi_port: 8080
+cp "$SCRIPT" "$ROOT/load-config.sh" "$E2E/bin/"
+cat > "$E2E/config.env" <<CFG
+CAMERA_SYNC_DEST_DIR=$E2E/archive
+CAMERA_SYNC_OWNER_USER=$(id -un)
+CAMERA_SYNC_OWNER_GROUP=$(id -gn)
+CAMERA_SYNC_USB_PRODUCT_ID=32f9
+CAMERA_SYNC_INSTALL_DIR=$E2E/bin
+CAMERA_SYNC_TRANSPORT=ccapi
+CAMERA_SYNC_MAC=aa:bb:cc:dd:ee:ff
 CFG
 
 # Three image bodies: with coordinates, without, and without-but-larger. Sizes
@@ -325,7 +446,7 @@ mkfix() {
     python3 - "$WORK" "$1" "$2" "$3" <<'PY'
 import struct, sys
 out, path, kind, pad = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
-src = "gps.jpg" if kind == "gps" else "nogps.jpg"
+src = {"gps": "gps.jpg", "nogps": "nogps.jpg", "other": "other.jpg"}[kind]
 data = open(f"{out}/{src}", "rb").read()
 # Pad after EOI: the parser only ever reads the header, so this changes the
 # file's size without changing its verdict — which is exactly how a real image
@@ -340,7 +461,7 @@ reset_e2e() {
 }
 run_e2e() {
     ( cd "$E2E" && env CAMERA_SYNC_GEO_FAKE_CARD="$E2E/card" \
-        CANON_SYNC_METRICS_DIR="$E2E/metrics" \
+        CAMERA_SYNC_CONFIG="$E2E/config.env" CAMERA_SYNC_METRICS_DIR="$E2E/metrics" \
         CAMERA_SYNC_GEO_MIN_INTERVAL_SECONDS=0 \
         "$@" bash "$E2E/bin/camera-sync.sh" 2>&1 | grep -v '^TEST SEAM' )
 }
@@ -461,6 +582,28 @@ mkfix "$E2E/card/U2.JPG" gps 400000    # a whole-KB change, visible for free
 u2=$(run_e2e CAMERA_SYNC_GEO_GIVEUP=0 CAMERA_SYNC_GEO_FAKE_TRANSPORT=usb)
 ck_contains "USB notices a card file changed size" "$u2" "U2.JPG: 47.495000,19.058333 — replaced"
 
+# ── a different photo that reused the name is never installed ────────────────
+# Canon's counter resets and wraps at 9999, so a card can hold a new shot under
+# a name the archive already uses. Larger and geotagged is not enough.
+reset_e2e
+mkfix "$E2E/archive/2026/09/F.JPG" nogps 100
+mkfix "$E2E/card/F.JPG"            other 4000
+out=$(run_e2e CAMERA_SYNC_GEO_GIVEUP=0)
+ck_contains "a different shot is recognised from the sniff" "$out" "F.JPG: the card file of that name is a different photo"
+ck "the local file is untouched" "$(has_gps "$E2E/archive/2026/09/F.JPG" >/dev/null; echo $?)" "1"
+ck "it is recorded as refused" \
+   "$(awk -F'\t' '$1=="F.JPG"{print $6}' "$E2E/archive/.geo/ledger.tsv")" "refused"
+ck "and does not prove the premise" \
+   "$(head -1 "$E2E/archive/.geo/ledger.tsv" | tr '\t' '\n' | grep '^premise=')" "premise=unknown"
+reset_e2e
+mkfix "$E2E/archive/2026/09/F.JPG" nogps 100
+mkfix "$E2E/card/F.JPG"            other 4000
+out=$(run_e2e CAMERA_SYNC_GEO_GIVEUP=0 CAMERA_SYNC_GEO_FAKE_RANGE=no)
+ck_contains "and from a whole-file download" "$out" "F.JPG: the card file of that name is a different photo"
+out=$(run_e2e CAMERA_SYNC_GEO=off CAMERA_SYNC_REFRESH=run CAMERA_SYNC_REFRESH_SCOPE=2026/09)
+ck_contains "a manual refresh refuses it too" "$out" "a different photo that reused the name"
+ck "still untouched" "$(has_gps "$E2E/archive/2026/09/F.JPG" >/dev/null; echo $?)" "1"
+
 # ── files deleted from the archive are fetched again ─────────────────────────
 # The quick exit asks only whether the card changed, so a month deleted locally
 # leaves it believing there is nothing to do. CAMERA_SYNC_RESCAN=1 is the way to
@@ -470,12 +613,20 @@ for i in 1 2 3; do
     mkfix "$E2E/archive/2026/09/S$i.JPG" gps "$i"
     mkfix "$E2E/card/S$i.JPG"            gps "$i"
 done
-run_e2e CAMERA_SYNC_GEO=off >/dev/null            # establishes the state file
+run_e2e CAMERA_SYNC_GEO=force >/dev/null          # the state file, and a ledger row each
 ck "state file records the card" "$(cat "$E2E/archive/.last_sync_count")" "3:S3.JPG"
+ck "the review recorded all three" "$(grep -c '^S[123].JPG' "$E2E/archive/.geo/ledger.tsv")" "3"
 rm -f "$E2E/archive/2026/09/S2.JPG"
 out=$(run_e2e CAMERA_SYNC_GEO=off)
 ck_contains "without a rescan the deletion goes unnoticed" "$out" "No new files"
 ck "and the file stays missing" "$(ls "$E2E/archive/2026/09/S2.JPG" 2>/dev/null | wc -l)" "0"
+# Letting a run through for the review must not turn it into a rescan.
+out=$(run_e2e CAMERA_SYNC_GEO=force)
+ck_contains "a run let through for the review says so" "$out" "Continuing to the geotag review"
+ck "and downloads nothing" "$(grep -c 'Downloading' <<<"$out")" "0"
+ck "so the deleted file stays deleted" "$(ls "$E2E/archive/2026/09/S2.JPG" 2>/dev/null | wc -l)" "0"
+ck "and its ledger row goes with it" "$(grep -c '^S2.JPG' "$E2E/archive/.geo/ledger.tsv")" "0"
+ck "while the others stay" "$(grep -c '^S[13].JPG' "$E2E/archive/.geo/ledger.tsv")" "2"
 out=$(run_e2e CAMERA_SYNC_GEO=off CAMERA_SYNC_RESCAN=1)
 ck_contains "a rescan says what it is doing"   "$out" "Rescan requested"
 ck_contains "and fetches the missing file"     "$out" "Downloading 1 new file"
@@ -486,13 +637,33 @@ out=$(run_e2e CAMERA_SYNC_GEO=off CAMERA_SYNC_RESCAN=1)
 ck_contains "a second rescan has nothing to do" "$out" "All 3 files already exist locally"
 
 # ── operator verbs ───────────────────────────────────────────────────────────
+# plan and status only report: a new photo on the card stays there, and the
+# ledger, the state file and the metrics are exactly as they were.
+mkfix "$E2E/card/N.JPG" gps 7
+fp() { md5sum "$E2E/archive/.geo/ledger.tsv" "$E2E/archive/.last_sync_count" \
+              "$E2E/metrics/canon_camera_sync.prom" | cut -d' ' -f1; }
+before=$(fp)
 p=$(run_e2e CAMERA_SYNC_GEO=plan)
-ck_contains "plan says what it would do" "$p" "PLAN: would examine"
-before=$(md5sum < "$E2E/archive/.geo/ledger.tsv")
+ck_contains "plan says what it would download" "$p" "PLAN: would download 1 new file(s) first."
+ck_contains "plan says what it would examine"  "$p" "PLAN: would examine"
 s=$(run_e2e CAMERA_SYNC_GEO=status)
 ck_contains "status reports the archive" "$s" "Geotag review:"
+ck_contains "from the last complete review" "$s" "As of the last complete review"
+ck "status never looks for the camera" "$(grep -c 'No new files' <<<"$s")" "0"
+ck "neither downloads the new photo" "$(ls "$E2E/archive/2026/09/N.JPG" 2>/dev/null | wc -l)" "0"
+ck "nor writes the ledger, the state file or the metrics" "$(fp)" "$before"
+rm -f "$E2E/card/N.JPG"
 off=$(run_e2e CAMERA_SYNC_GEO=off)
-ck "geo_review off does not run the review" "$(grep -c 'Geotag review:' <<<"$off")" "0"
+ck "CAMERA_SYNC_GEO=off does not run the review" "$(grep -c 'Geotag review:' <<<"$off")" "0"
+{ cat "$E2E/config.env"; echo CAMERA_SYNC_GEO=status; } > "$E2E/verb.env"
+v=$(run_e2e CAMERA_SYNC_CONFIG="$E2E/verb.env")
+ck_contains "a one-off verb in the config file is refused" "$v" "is for a single run"
+
+# ── a broken config file still reaches the metrics ───────────────────────────
+mkdir -p "$WORK/m-broken"
+run_e2e CAMERA_SYNC_CONFIG="$WORK/bad.env" CAMERA_SYNC_METRICS_DIR="$WORK/m-broken" >/dev/null
+ck "it is counted as a startup error" \
+   "$(awk '/^canon_sync_runs_total\{result="startup_error"\}/ {print $2}' "$WORK/m-broken/canon_camera_sync.prom")" "1"
 
 # ── metrics stay parseable ───────────────────────────────────────────────────
 group "metrics"
@@ -508,16 +679,16 @@ ck "every value is numeric" \
    "$(grep -v '^#' "$prom" | awk '{print $2}' | grep -cv '^-\?[0-9]\+\(\.[0-9]\+\)\?$')" "0"
 if command -v promtool >/dev/null; then
     o=$(promtool check metrics < "$prom" 2>&1); ck "promtool accepts the file" "$o" ""
-elif docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^prometheus$'; then
-    o=$(docker exec -i prometheus promtool check metrics < "$prom" 2>&1); ck "promtool accepts the file" "$o" ""
+elif [[ -n "${PROMTOOL_CONTAINER:-}" ]]; then
+    o=$(docker exec -i "$PROMTOOL_CONTAINER" promtool check metrics < "$prom" 2>&1); ck "promtool accepts the file" "$o" ""
 else
-    printf '  \033[33mskip\033[0m promtool not available\n'
+    printf '  \033[33mskip\033[0m promtool not available (install it, or set PROMTOOL_CONTAINER)\n'
 fi
 
 # ───────────────────────────────────────────────────────────────────────────────
 if (( WITH_ARCHIVE )); then
     group "the real archive"
-    DEST=$(grep -E '^dest_base:' "$ROOT/config.yml" 2>/dev/null | head -1 | sed 's/^[^:]*:[[:space:]]*//; s/[[:space:]]*#.*//; s/^["'"'"']//; s/["'"'"']$//')
+    DEST=$( source "$ROOT/load-config.sh"; load_config 2>/dev/null; read_settings; printf "%s" "$DEST_BASE" )
     if [[ -d "$DEST" ]]; then
         census="$WORK/census.tsv"
         find "$DEST" -type f \( -iname '*.jpg' -o -iname '*.cr3' \) -not -path '*/.*' -print0 \
@@ -529,7 +700,7 @@ if (( WITH_ARCHIVE )); then
             "$(awk -F'\t' '$1==0' "$census" | wc -l)" \
             "$(awk -F'\t' '$1==1' "$census" | wc -l)"
     else
-        printf '  \033[33mskip\033[0m dest_base not readable\n'
+        printf '  \033[33mskip\033[0m no readable CAMERA_SYNC_DEST_DIR: set it, or run with sudo to read the config\n'
     fi
 fi
 

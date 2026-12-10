@@ -5,10 +5,11 @@
 # File ownership is set to the configured user via chown in the script.
 #
 # NOTE: This file is the TEMPLATE install.sh installs from. The placeholder
-#       markers below are substituted with validated values from config.yml.
+#       markers below are substituted with validated settings from
+#       /etc/canon-camera-sync/config.env.
 #       Every other line is installed verbatim, so this file — not install.sh —
 #       is where the hardening set lives.
-#       To change values, edit config.yml and re-run: sudo ./install.sh
+#       To change them, edit that file and re-run: sudo ./install.sh
 
 [Unit]
 Description=Canon Camera Photo Sync
@@ -18,6 +19,11 @@ After=local-fs.target
 Type=oneshot
 ExecStartPre=/bin/sleep @PRE_DELAY@
 ExecStart=@SCRIPT_DIR@/camera-sync.sh
+# A oneshot unit otherwise waits for ever, and a hung run holds the lock the
+# Wi-Fi unit needs too, so nothing would sync over either transport. The script
+# bounds each gphoto2 call itself; this is the backstop. Six hours covers a full
+# card at USB speeds with plenty to spare.
+TimeoutStartSec=6h
 StandardOutput=journal
 StandardError=journal
 
@@ -40,7 +46,7 @@ RuntimeDirectory=canon-camera-sync
 # place, and tearing it down mid-run would hand the two runs different
 # inodes for the same path — i.e. no mutual exclusion at all.
 RuntimeDirectoryPreserve=yes
-# Prometheus metrics for the Grafana dashboard. The leading '-' marks the path
+# Prometheus metrics (node_exporter textfile collector). The leading '-' marks the path
 # optional: without it a missing directory makes the unit fail to start, whereas
 # here it is skipped and the script's writability probe turns metrics off.
 ReadWritePaths=-@METRICS_DIR@

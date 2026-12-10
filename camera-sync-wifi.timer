@@ -4,13 +4,13 @@
 # camera's own SSDP announcement within seconds of it being switched on. This
 # timer exists only to catch an announcement that was missed — multicast is
 # lossy, and the watcher could be restarting at the wrong moment — so it runs
-# at a low duty cycle rather than the tight poll it used to be.
+# at a low duty cycle.
 #
 # OnUnitInactiveSec re-arms only once the service goes inactive, so ticks can
 # never stack on top of a transfer already in progress.
 #
-# Ship disabled; enable only after one clean full run:
-#   sudo systemctl enable --now canon-camera-sync-wifi.timer
+# install.sh installs and enables it, with the watcher, when CAMERA_SYNC_MAC is
+# set, and removes both when it is cleared.
 
 [Unit]
 Description=Poll for the Canon camera on Wi-Fi

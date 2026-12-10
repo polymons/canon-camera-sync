@@ -5,8 +5,8 @@
 # instead of a timer polling for it. canon-camera-sync-wifi.timer stays enabled
 # as a slow safety net for a missed announcement (multicast is lossy).
 #
-# Installed and enabled by install.sh, which fills in the placeholders from
-# config.yml.
+# Installed and enabled by install.sh when CAMERA_SYNC_MAC is set, with the
+# placeholders filled in from config.env. Restart it after changing the MAC.
 
 [Unit]
 Description=Canon Camera SSDP Watch (triggers sync when the camera appears)
@@ -23,7 +23,8 @@ StandardError=journal
 
 # Runs as root only so it can call `systemctl start` on the sync unit. The
 # socket itself needs no privilege — SSDP is udp/1900, above the reserved range.
-# The process writes nothing, so it can be locked down hard.
+# The process reads its config and writes one thing, the camera's address, into
+# its runtime directory, so it can be locked down hard.
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
@@ -34,6 +35,9 @@ ProtectControlGroups=yes
 RestrictRealtime=yes
 MemoryDenyWriteExecute=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# /run/canon-camera-watch, the one writable path: camera-sync.sh reads the
+# camera's last announced address from it when its own discovery comes up empty.
+RuntimeDirectory=canon-camera-watch
 # Multicast receive needs no capability; drop the lot.
 CapabilityBoundingSet=
 AmbientCapabilities=

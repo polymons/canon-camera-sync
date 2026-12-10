@@ -1,23 +1,29 @@
 #!/bin/bash
 set -euo pipefail
 
-# ─── Load configuration from config.yml ────────────────────────────────────────
-# Resolve the directory where this script lives, so config.yml is found
-# regardless of the working directory.
+# ─── Load configuration ────────────────────────────────────────────────────────
+# Settings are CAMERA_SYNC_* environment variables, filled in from
+# /etc/canon-camera-sync/config.env for anything the environment leaves unset;
+# load-config.sh defines every name and default. Loaded first because the
+# metrics directory below is one of them. A file that cannot be parsed fails the
+# run further down, once the EXIT trap is in place to record it.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CONFIG_FILE="$SCRIPT_DIR/config.yml"
+# shellcheck source=load-config.sh
+source "$SCRIPT_DIR/load-config.sh"
+CONFIG_LOADED=1
+load_config || CONFIG_LOADED=0
+read_settings
 
 # ─── Prometheus metrics (node_exporter textfile collector) ─────────────────────
 # Written as a .prom file that node_exporter picks up and Prometheus scrapes, so
-# a run's progress, outcome and error counts are visible in Grafana without
-# reading the journal. Entirely optional: if the directory is not there, or is
-# not writable, every function below becomes a no-op and the script behaves
-# exactly as it did before. That is what keeps this repo standalone.
+# a run's progress, outcome and error counts can be graphed without reading the
+# journal. Entirely optional: if the directory is not there, or is not writable,
+# every function below becomes a no-op and the script behaves the same in every
+# other respect. That is what keeps this repo standalone.
 #
-# This block sits above the config parse deliberately, so the validation exits
-# further down are still recorded rather than vanishing silently.
+# This block sits above the settings validation deliberately, so the validation
+# exits further down are still recorded rather than vanishing silently.
 umask 022
-METRICS_DIR="${CANON_SYNC_METRICS_DIR:-/var/lib/node_exporter/textfile_collector}"
 METRICS_FILE="$METRICS_DIR/canon_camera_sync.prom"
 
 # The probe is the whole portability mechanism. A dev box with no such
@@ -31,8 +37,18 @@ METRICS_ENABLED=0
 # question this run never asked, move last_success_timestamp_seconds and add a
 # runs_total entry. Read the environment variable directly — REFRESH_MODE is
 # derived much further down, long after this line.
+#
+# CAMERA_SYNC_GEO=plan and =status join them too. They only report, and write
+# nothing anywhere: not metrics, not the ledger, not the state file. That holds
+# only when they come from the environment; left in config.env they are refused
+# further down, and that failure is worth recording like any other.
+REPORT_ONLY=""
+case "${CAMERA_SYNC_GEO:-}" in
+    plan|status)
+        [[ "$CONFIG_FILE_KEYS" == *" CAMERA_SYNC_GEO "* ]] || REPORT_ONLY="$CAMERA_SYNC_GEO" ;;
+esac
 if [[ -d "$METRICS_DIR" && -w "$METRICS_DIR" && "${DRY_RUN:-0}" != 1 \
-      && -z "${CAMERA_SYNC_REFRESH:-}" ]]; then
+      && -z "${CAMERA_SYNC_REFRESH:-}" && -z "$REPORT_ONLY" ]]; then
     METRICS_ENABLED=1
 fi
 
@@ -405,7 +421,7 @@ cleanup() {
     # trap, before `local` overwrites $?.
     local rc=$?
     metrics_final "$rc" || true
-    [[ -n "${STAGING_DIR:-}" && -d "$STAGING_DIR" ]] && rm -rf "$STAGING_DIR"
+    [[ -z "${REPORT_ONLY:-}" && -n "${STAGING_DIR:-}" && -d "$STAGING_DIR" ]] && rm -rf "$STAGING_DIR"
     # This run's own ledger write target, if it died mid-save. Only ever ours:
     # the name carries the pid, and the flock guarantees no sibling run.
     [[ -n "${GEO_DIR:-}" ]] && rm -f "$GEO_DIR/.ledger.$$.tmp" 2>/dev/null
@@ -421,118 +437,30 @@ trap cleanup EXIT
 # exit lets cleanup do its job. 143 = 128 + SIGTERM, the conventional status.
 trap 'exit 143' TERM INT HUP
 
-if [[ ! -f "$CONFIG_FILE" ]]; then
-    echo "ERROR: config.yml not found at $CONFIG_FILE"
-    echo "Copy config.example.yml to config.yml and edit it for your setup."
-    exit 1
-fi
-
-# Parse a value from flat YAML (key: value). Strips comments and quotes.
-yml_get() {
-    local val
-    val=$(grep -E "^${1}:" "$CONFIG_FILE" | head -1 | sed "s/^${1}:[[:space:]]*//" | sed 's/[[:space:]]*#.*//' | sed 's/^["'\'']\(.*\)["'\'']$/\1/')
-    echo "$val"
-}
-
-# Read user-specific settings from config.yml
-DEST_BASE="$(yml_get dest_base)"
-OWNER_USER="$(yml_get owner_user)"
-OWNER_GROUP="$(yml_get owner_group)"
-# Camera brand/name used to verify detection (e.g. "canon", "nikon")
-CAMERA_DETECT_NAME="$(yml_get camera_detect_name)"
-
-# Transport used to reach the camera: auto | usb | ccapi.
-# "auto" (the default, and what an absent key resolves to) prefers USB whenever
-# the camera is plugged in — it is faster and needs no camera-side setup — and
-# falls back to Wi-Fi automatically. Pin usb/ccapi only to force one.
-TRANSPORT="$(yml_get transport)"
-TRANSPORT="${TRANSPORT:-auto}"
-TRANSPORT="${TRANSPORT,,}"
-
-# The camera is identified by its Wi-Fi MAC and its address looked up in the ARP
-# table at run time, so it can stay on DHCP with no router reservation.
-CAMERA_MAC="$(yml_get camera_mac)"
-
-# CCAPI listens on 8080 unless changed in the camera's Camera Control API menu.
-CCAPI_PORT="$(yml_get ccapi_port)"
-CCAPI_PORT="${CCAPI_PORT:-8080}"
-# Only needed if an account is registered under the camera's Account settings;
-# with none registered CCAPI is open on the LAN and these stay empty.
-CCAPI_USER="$(yml_get ccapi_user)"
-CCAPI_PASSWORD="$(yml_get ccapi_password)"
-
-STATE_FILE="$DEST_BASE/.last_sync_count"
-
 # ─── Validate configuration ────────────────────────────────────────────────────
-if [[ "$DEST_BASE" == "/path/to/your/photo/destination" || -z "$DEST_BASE" ]]; then
-    echo "ERROR: 'dest_base' in config.yml is not configured."
-    exit 1
-fi
-if [[ "$DEST_BASE" != /* ]]; then
-    echo "ERROR: dest_base must be an absolute path."
-    exit 1
-fi
-if ! id -u "$OWNER_USER" &>/dev/null; then
-    echo "ERROR: owner_user '$OWNER_USER' does not exist on this system."
-    exit 1
-fi
-if ! getent group "$OWNER_GROUP" &>/dev/null; then
-    echo "ERROR: owner_group '$OWNER_GROUP' does not exist on this system."
-    exit 1
-fi
-case "$TRANSPORT" in
-    usb|auto) ;;
-    ccapi)
-        if [[ -z "$CAMERA_MAC" ]]; then
-            echo "ERROR: transport is pinned to 'ccapi' but 'camera_mac' is not set in config.yml."
-            exit 1
-        fi
-        ;;
-    *)
-        echo "ERROR: transport must be 'auto', 'usb' or 'ccapi' (got '$TRANSPORT')."
-        exit 1
-        ;;
-esac
-if ! [[ "$CCAPI_PORT" =~ ^[0-9]{1,5}$ ]] || (( CCAPI_PORT < 1 || CCAPI_PORT > 65535 )); then
-    echo "ERROR: ccapi_port must be a TCP port number (got '$CCAPI_PORT')."
-    exit 1
-fi
-# Accepts colon- or dash-separated; normalised to lower-case colons for lookup.
-if [[ -n "$CAMERA_MAC" ]]; then
-    if ! [[ "$CAMERA_MAC" =~ ^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$ ]]; then
-        echo "ERROR: camera_mac must be a MAC address (e.g. AA:BB:CC:DD:EE:FF)."
-        exit 1
-    fi
-    CAMERA_MAC="${CAMERA_MAC//-/:}"
-    CAMERA_MAC="${CAMERA_MAC,,}"
-fi
-# The two forms the rest of the script needs, derived once: colon-separated for
-# the kernel's neighbour table, bare hex for the MAC the camera embeds in its
-# UPnP UUID. Empty when no camera_mac is configured, which is handled upstream.
+# check_settings also normalises CAMERA_MAC to lower-case colons, the form the
+# kernel's neighbour table uses.
+(( CONFIG_LOADED )) || exit 1
+check_settings || exit 1
+STATE_FILE="$DEST_BASE/.last_sync_count"
+# Bare hex, for the MAC the camera embeds in its UPnP UUID. Empty when no
+# CAMERA_SYNC_MAC is configured, which is handled upstream.
 CAMERA_MAC_HEX="${CAMERA_MAC//:/}"
 
 # Ensure destination base exists
-mkdir -p "$DEST_BASE"
+[[ -n "$REPORT_ONLY" ]] || mkdir -p "$DEST_BASE"
 
 # Only one sync at a time. STAGING_DIR is a fixed path that cleanup() wipes, so
 # two overlapping runs (udev USB plus the Wi-Fi timer, say) would delete each
 # other's in-flight downloads. The lock lives in /run rather than on DEST_BASE:
-# that mount is fuseblk without 'flock', where locking can silently no-op.
+# it may be a FUSE mount (NTFS via ntfs-3g, say) without 'flock', where locking
+# can silently no-op.
 #
-# Two candidates, in order. The systemd units set RuntimeDirectory=, which gives
-# a writable /run/canon-camera-sync even under ProtectSystem=strict — that makes
-# the whole of /run read-only, so the bare /run path below would fail the probe
-# and silently drop locking altogether. The flat path is the fallback for a
-# manual root run outside systemd.
-#
-# Probe writability first: bash reports a failed redirection on the real stderr
-# regardless of 2>/dev/null, and a manual non-root run should not be noisy about
-# a lock it cannot take. Locking is best-effort; the systemd path runs as root.
 # One path, always. The systemd units create /run/canon-camera-sync via
 # RuntimeDirectory= (the only way it can exist when ProtectSystem=strict makes
-# the rest of /run read-only); a manual root run creates it with the mkdir. A
-# second candidate path was deliberately removed: two runs picking different
-# lock files exclude nothing, which is the exact failure this lock prevents.
+# the rest of /run read-only); a manual root run creates it with the mkdir.
+# There is deliberately no fallback path: two runs picking different lock files
+# exclude nothing, which is the exact failure this lock prevents.
 #
 # Non-root runs cannot write /run and so run unlocked — best-effort by design,
 # since the systemd path is what actually runs in production. The probe is what
@@ -563,11 +491,13 @@ metrics_emit
 # This has to happen before the USB probe below, since gvfs holding the device
 # is exactly what makes that probe fail. Skipped only when the config pins
 # ccapi, where USB is never touched at all.
-# Only worth doing when gvfs is actually up. With transport: auto this block is
+# Only worth doing when gvfs is actually up. With the auto transport this block is
 # reached by every Wi-Fi poll too, and killing a desktop service and sleeping 2s
 # before even checking whether a camera is on USB costs ~96s a day and restarts
 # a GNOME daemon dozens of times for nothing.
-if [[ "$TRANSPORT" != ccapi ]] && pgrep -f 'gvfs-gphoto2-volume-monitor' >/dev/null 2>&1; then
+# A status report never reaches the camera, so it leaves the desktop alone too.
+if [[ "$TRANSPORT" != ccapi && "$REPORT_ONLY" != status ]] \
+   && pgrep -f 'gvfs-gphoto2-volume-monitor' >/dev/null 2>&1; then
     pkill -f gvfs-gphoto2-volume-monitor 2>/dev/null || true
     sleep 2
 fi
@@ -597,6 +527,14 @@ CCAPI_LIST_TIMEOUT=120
 CCAPI_FETCH_TIMEOUT=900
 # A sniff is 256 KiB, not a whole file, so it gets its own much shorter budget.
 CCAPI_SNIFF_TIMEOUT=60
+# gphoto2 has no timeout of its own, so one stalled transfer would hold the run,
+# and the lock both units share, until systemd's start timeout. Every call is
+# bounded instead: detection and listings by a flat limit, a download by its
+# listed size at a pessimistic 1 MB/s plus a margin, or a flat half hour when
+# the listing gave no size.
+USB_CALL_TIMEOUT=300
+USB_FETCH_MARGIN=120
+USB_FETCH_TIMEOUT_UNSIZED=1800
 
 # How much of a file the geo review pulls to answer "does the card copy have
 # coordinates?". This is NOT a tunable and must never become a config key: it is
@@ -609,7 +547,9 @@ CCAPI_SNIFF_TIMEOUT=60
 GEO_SNIFF_BYTES=262144
 
 ACTIVE_TRANSPORT=""
-CAMERA_IP=""        # discovered from camera_mac at run time
+CAMERA_IP=""        # discovered from CAMERA_SYNC_MAC at run time
+# Written by canon-camera-watch.py into its unit's RuntimeDirectory=.
+WATCH_HINT_FILE="/run/canon-camera-watch/camera-ip"
 CCAPI_CONTENTS=""   # the /contents URL, discovered from GET /ccapi
 
 # ─── Refresh mode ──────────────────────────────────────────────────────────────
@@ -621,8 +561,9 @@ CCAPI_CONTENTS=""   # the /contents URL, discovered from GET /ccapi
 # down carry a GPS block with no latitude/longitude, and the card copy only
 # improves once the link is restored.
 #
-# It is deliberately an environment variable and not a config.yml key: no unit
-# file sets it, so the udev, SSDP and timer paths cannot reach this code at all.
+# It is deliberately a per-run environment variable, not a setting: load-config.sh
+# ignores it in config.env, with a warning, and no unit sets it, so the udev,
+# SSDP and timer paths cannot reach this code at all.
 #
 #   CAMERA_SYNC_REFRESH=probe   fetch ONE candidate, report, promote nothing
 #   CAMERA_SYNC_REFRESH=run     fetch every candidate, promote the ones that gain GPS
@@ -651,7 +592,7 @@ if [[ -n "$REFRESH_MODE" ]]; then
         exit 1
     fi
     # Unscoped, the candidate set is every card file whose local copy lacks GPS,
-    # which on this archive is thousands of files across years that were shot
+    # which in a large archive is thousands of files across years that were shot
     # without the phone link and will never improve. Requiring a scope keeps a
     # refresh an explicit, bounded operation rather than a full-card sweep.
     if [[ "$REFRESH_MODE" == run && -z "$REFRESH_SCOPE" ]]; then
@@ -679,86 +620,92 @@ fi
 # timestamp are unchanged cannot have gained anything and is not re-examined, so
 # the steady-state cost of an event is a listing comparison and nothing else.
 #
-#   geo_review: auto   run when the ledger says there is something to look at
-#   geo_review: off    never run; the manual CAMERA_SYNC_REFRESH path still works
-#   geo_review: force  run every event, ignoring geo_min_interval_seconds
+#   CAMERA_SYNC_GEO=auto   run when the ledger says there is something to look at
+#   CAMERA_SYNC_GEO=off    never run; the manual CAMERA_SYNC_REFRESH path still works
+#   CAMERA_SYNC_GEO=force  run every event, ignoring the minimum interval
 #
-# CAMERA_SYNC_GEO overrides the config key and adds three operator verbs:
+# Set for a single run, CAMERA_SYNC_GEO also takes three operator verbs:
 #
 #   rearm    re-open a premise the ledger has written off, then run normally
-#   plan     print what a run would examine and why; fetch and write nothing
-#   status   print the ledger summary and exit; touch neither camera nor disk
-GEO_MODE="${CAMERA_SYNC_GEO:-$(yml_get geo_review)}"
-GEO_MODE="${GEO_MODE:-auto}"
+#   plan     list what a run would download and examine; fetch and write nothing
+#   status   summarise the ledger and exit; contact no camera, write nothing
+GEO_MODE="${CAMERA_SYNC_GEO:-auto}"
 
-# Read every budget through this so a config key, an environment override and a
-# default all land in one place, and a non-numeric value in any of the three
-# fails loudly here rather than as an arithmetic error 1200 lines later.
+# Read every budget through this so a setting and its default land in one place,
+# and a non-numeric value fails loudly here rather than as an arithmetic error
+# 1200 lines later. The message goes to stderr: callers run this inside $(...),
+# which would swallow it on stdout and leave only set -e's silent exit.
 geo_num() {
-    local key="$1" def="$2" env_name="$3" v
-    v="${!env_name:-}"
-    [[ -n "$v" ]] || v="$(yml_get "$key")"
-    v="${v:-$def}"
+    local name="$1" def="$2" v
+    v="${!name:-$def}"
     if ! [[ "$v" =~ ^[0-9]+$ ]]; then
-        echo "ERROR: $key must be a non-negative integer (got '$v')."
+        echo "ERROR: $name must be a non-negative integer (got '$v')." >&2
         exit 1
     fi
-    printf '%s' "$v"
+    # Decimal even with a leading zero, which arithmetic would read as octal.
+    printf '%s' "$(( 10#$v ))"
 }
 
 # Per-transport, because the two events mean different things. A cable being
 # plugged in is deliberate and the link runs at ~10 MB/s, so it can afford a
 # long pass; a Wi-Fi announcement is incidental — the camera may be switched off
 # again in a minute — so it takes a smaller bite and resumes on the next one.
-GEO_BUDGET_FILES_USB="$(geo_num geo_budget_files_usb 150 CAMERA_SYNC_GEO_BUDGET_FILES_USB)"
-GEO_BUDGET_FILES_CCAPI="$(geo_num geo_budget_files_ccapi 400 CAMERA_SYNC_GEO_BUDGET_FILES_CCAPI)"
+GEO_BUDGET_FILES_USB="$(geo_num CAMERA_SYNC_GEO_BUDGET_FILES_USB 150)"
+GEO_BUDGET_FILES_CCAPI="$(geo_num CAMERA_SYNC_GEO_BUDGET_FILES_CCAPI 400)"
 # Used only when the camera turns out not to honour HTTP Range, in which case
 # every check costs a whole file instead of 256 KiB and the budget has to drop
 # by two orders of magnitude to match.
-GEO_BUDGET_FILES_CCAPI_FULL="$(geo_num geo_budget_files_ccapi_full 20 CAMERA_SYNC_GEO_BUDGET_FILES_CCAPI_FULL)"
-GEO_BUDGET_SECONDS_USB="$(geo_num geo_budget_seconds_usb 900 CAMERA_SYNC_GEO_BUDGET_SECONDS_USB)"
-GEO_BUDGET_SECONDS_CCAPI="$(geo_num geo_budget_seconds_ccapi 300 CAMERA_SYNC_GEO_BUDGET_SECONDS_CCAPI)"
+GEO_BUDGET_FILES_CCAPI_FULL="$(geo_num CAMERA_SYNC_GEO_BUDGET_FILES_CCAPI_FULL 20)"
+GEO_BUDGET_SECONDS_USB="$(geo_num CAMERA_SYNC_GEO_BUDGET_SECONDS_USB 900)"
+GEO_BUDGET_SECONDS_CCAPI="$(geo_num CAMERA_SYNC_GEO_BUDGET_SECONDS_CCAPI 300)"
 
 # The premise ladder. Whether this camera ever writes coordinates onto a card
-# file after capture is an empirical question, and on this archive 93% of stills
-# have an empty GPS block — so a single miss proves nothing, it is just the base
-# rate. Until a hit is seen the review spends only geo_probe_files checks per
-# event; after geo_giveup cumulative misses with no hit at all it writes the
-# premise off and stops, which costs one wasted event's worth of traffic rather
-# than a full-card sweep. Both counters live in the ledger, so they accumulate
-# across events instead of resetting per run the way REFRESH_GIVEUP does.
-GEO_PROBE_FILES="$(geo_num geo_probe_files 5 CAMERA_SYNC_GEO_PROBE_FILES)"
-GEO_GIVEUP="$(geo_num geo_giveup 25 CAMERA_SYNC_GEO_GIVEUP)"
+# file after capture is an empirical question, and on the archive this was built
+# against 93% of stills have an empty GPS block — so a single miss proves
+# nothing, it is just the base rate. Until a hit is seen the review spends only
+# CAMERA_SYNC_GEO_PROBE_FILES checks per event; after CAMERA_SYNC_GEO_GIVEUP
+# cumulative misses with no hit at all it writes the premise off and stops,
+# which costs one wasted event's worth of traffic rather than a full-card sweep.
+# Both counters live in the ledger, so they accumulate across events instead of
+# resetting per run the way REFRESH_GIVEUP does.
+GEO_PROBE_FILES="$(geo_num CAMERA_SYNC_GEO_PROBE_FILES 5)"
+GEO_GIVEUP="$(geo_num CAMERA_SYNC_GEO_GIVEUP 25)"
 # A written-off premise still has to be able to come back, or a location merge
 # run next year would never be noticed. Two routes, both cheap: a rotation of
 # metadata-only probes over files the ledger has already settled, and — on USB,
 # for free — the whole-KB sizes in the listing itself.
-GEO_REARM_PROBE_FILES="$(geo_num geo_rearm_probe_files 25 CAMERA_SYNC_GEO_REARM_PROBE_FILES)"
-GEO_REARM_KB_THRESHOLD="$(geo_num geo_rearm_kb_threshold 3 CAMERA_SYNC_GEO_REARM_KB_THRESHOLD)"
+GEO_REARM_PROBE_FILES="$(geo_num CAMERA_SYNC_GEO_REARM_PROBE_FILES 25)"
+GEO_REARM_KB_THRESHOLD="$(geo_num CAMERA_SYNC_GEO_REARM_KB_THRESHOLD 3)"
 
 # One power-on produces a burst of SSDP announcements and the camera re-announces
 # every ~15 minutes, so without this a settled ledger would be re-walked several
 # times an hour to reach the same conclusion.
-GEO_MIN_INTERVAL="$(geo_num geo_min_interval_seconds 3600 CAMERA_SYNC_GEO_MIN_INTERVAL_SECONDS)"
+GEO_MIN_INTERVAL="$(geo_num CAMERA_SYNC_GEO_MIN_INTERVAL_SECONDS 3600)"
 # Firmware updates happen; a camera that refused Range once should be asked again.
-GEO_RANGE_RECHECK_DAYS="$(geo_num geo_range_recheck_days 30 CAMERA_SYNC_GEO_RANGE_RECHECK_DAYS)"
-GEO_LEDGER_MAX_ROWS="$(geo_num geo_ledger_max_rows 20000 CAMERA_SYNC_GEO_LEDGER_MAX_ROWS)"
+GEO_RANGE_RECHECK_DAYS="$(geo_num CAMERA_SYNC_GEO_RANGE_RECHECK_DAYS 30)"
 # Batched `gphoto2 --show-info` is how the USB path gets exact byte sizes. Set to
 # 0 if a firmware/driver combination produces output this cannot parse; the
 # review then falls back to downloading, which is correct but far more expensive.
-GEO_SHOW_INFO_BATCH="$(geo_num geo_show_info_batch 1 CAMERA_SYNC_GEO_SHOW_INFO_BATCH)"
+GEO_SHOW_INFO_BATCH="$(geo_num CAMERA_SYNC_GEO_SHOW_INFO_BATCH 1)"
 
 GEO_REARM_REQUESTED=0
 GEO_PLAN_ONLY=0
 GEO_STATUS_ONLY=0
+# The verbs answer a question once; left in config.env, every udev, SSDP and
+# timer run would answer it instead of syncing.
+if [[ "$GEO_MODE" =~ ^(rearm|plan|status)$ && "$CONFIG_FILE_KEYS" == *" CAMERA_SYNC_GEO "* ]]; then
+    echo "ERROR: CAMERA_SYNC_GEO=$GEO_MODE is for a single run; set it in the environment"
+    echo "       (sudo env CAMERA_SYNC_GEO=$GEO_MODE ...), not in $CONFIG_FILE."
+    exit 1
+fi
 case "$GEO_MODE" in
     auto|off|force) ;;
     rearm)  GEO_REARM_REQUESTED=1; GEO_MODE=force ;;
     plan)   GEO_PLAN_ONLY=1;       GEO_MODE=force ;;
     status) GEO_STATUS_ONLY=1;     GEO_MODE=force ;;
     *)
-        echo "ERROR: geo_review must be 'auto', 'off' or 'force' (got '$GEO_MODE')."
-        echo "       CAMERA_SYNC_GEO additionally accepts 'rearm', 'plan' and 'status'."
+        echo "ERROR: CAMERA_SYNC_GEO must be auto, off or force, or for a single run"
+        echo "       rearm, plan or status (got '$GEO_MODE')."
         exit 1
         ;;
 esac
@@ -999,33 +946,46 @@ import struct, sys
 HEADER_BYTES = 262144
 
 
-def verdict(path):
-    """Return (code, "lat,lon") for one file."""
-    try:
-        with open(path, "rb") as fh:
-            d = fh.read(HEADER_BYTES)
-    except Exception:
-        return 2, ""
+def read_ifd(d, base, off):
+    bo = ">" if d[base:base + 2] == b"MM" else "<"
+    if base + off + 2 > len(d):
+        return bo, {}
+    n = struct.unpack(bo + "H", d[base + off:base + off + 2])[0]
+    out = {}
+    for i in range(n):
+        e = base + off + 2 + i * 12
+        if e + 12 > len(d):
+            break
+        tag, typ, cnt = struct.unpack(bo + "HHI", d[e:e + 8])
+        out[tag] = (typ, cnt, d[e + 8:e + 12])
+    return bo, out
 
-    def read_ifd(base, off):
-        bo = ">" if d[base:base + 2] == b"MM" else "<"
-        if base + off + 2 > len(d):
-            return bo, {}
-        n = struct.unpack(bo + "H", d[base + off:base + off + 2])[0]
-        out = {}
-        for i in range(n):
-            e = base + off + 2 + i * 12
-            if e + 12 > len(d):
-                break
-            tag, typ, cnt = struct.unpack(bo + "HHI", d[e:e + 8])
-            out[tag] = (typ, cnt, d[e + 8:e + 12])
-        return bo, out
 
-    def first_ifd(base):
-        if base + 8 > len(d) or d[base:base + 2] not in (b"MM", b"II"):
-            return None
-        bo = ">" if d[base:base + 2] == b"MM" else "<"
-        return read_ifd(base, struct.unpack(bo + "I", d[base + 4:base + 8])[0])
+def first_ifd(d, base):
+    if base + 8 > len(d) or d[base:base + 2] not in (b"MM", b"II"):
+        return None
+    bo = ">" if d[base:base + 2] == b"MM" else "<"
+    return read_ifd(d, base, struct.unpack(bo + "I", d[base + 4:base + 8])[0])
+
+
+def sub_ifd(d, base, bo, ifd, tag):
+    """The IFD an offset-valued tag points at, or None without the tag."""
+    if tag not in ifd:
+        return None
+    return read_ifd(d, base, struct.unpack(bo + "I", ifd[tag][2])[0])[1]
+
+
+def jpeg_tiff(d):
+    """(base, bo, IFD0) of a JPEG Exif block, or None."""
+    k = d.find(b"Exif\x00\x00")
+    if k < 0:
+        return None
+    r = first_ifd(d, k + 6)
+    return (k + 6,) + r if r else None
+
+
+def verdict(d):
+    """Return (code, "lat,lon") for one file header."""
 
     def coord(base, bo, entry):
         typ, cnt, raw = entry
@@ -1054,25 +1014,20 @@ def verdict(path):
     parsed = False
     if d[:2] == b"\xff\xd8":
         # JPEG: TIFF block sits after the APP1 Exif header; IFD0 tag 0x8825
-        # points at the GPS IFD.
-        k = d.find(b"Exif\x00\x00")
-        if k >= 0:
-            base = k + 6
-            r = first_ifd(base)
-            if r:
-                bo, ifd0 = r
-                parsed = True
-                # No 0x8825 at all is a complete answer, not a failure: some
-                # frames genuinely carry no GPS IFD.
-                if 0x8825 in ifd0:
-                    bo, gps = read_ifd(base, struct.unpack(bo + "I", ifd0[0x8825][2])[0])
+        # points at the GPS IFD. No 0x8825 at all is a complete answer, not a
+        # failure: some frames genuinely carry no GPS IFD.
+        r = jpeg_tiff(d)
+        if r:
+            base, bo, ifd0 = r
+            parsed = True
+            gps = sub_ifd(d, base, bo, ifd0, 0x8825)
     elif d[4:8] == b"ftyp":
         # CR3 is ISO-BMFF and has no APP1 segment. Its CMT4 box payload is a
         # bare TIFF block whose first IFD *is* the GPS IFD.
         j = d.find(b"CMT4")
         if j >= 0:
             base = j + 4
-            r = first_ifd(base)
+            r = first_ifd(d, base)
             if r:
                 bo, gps = r
                 parsed = True
@@ -1094,21 +1049,67 @@ def verdict(path):
     return 0, "%.6f,%.6f" % (lat, lon)
 
 
+def taken(d):
+    """EXIF DateTimeOriginal exactly as written, or "" if the header has none.
+
+    JPEG reaches the Exif IFD through IFD0 tag 0x8769; in a CR3 it is the
+    first IFD of the CMT2 box, beside the CMT4 GPS block verdict() reads.
+    """
+    exif = None
+    if d[:2] == b"\xff\xd8":
+        r = jpeg_tiff(d)
+        if r:
+            base, bo, ifd0 = r
+            exif = sub_ifd(d, base, bo, ifd0, 0x8769)
+    elif d[4:8] == b"ftyp":
+        j = d.find(b"CMT2")
+        r = first_ifd(d, j + 4) if j >= 0 else None
+        if r:
+            base = j + 4
+            bo, exif = r
+    if not exif or 0x9003 not in exif:
+        return ""
+    typ, cnt, raw = exif[0x9003]
+    if typ != 2 or cnt < 19:
+        return ""
+    off = struct.unpack(bo + "I", raw)[0]
+    s = d[base + off:base + off + 19].decode("ascii", "replace")
+    # A body with no clock set writes blanks or zeroes here; that identifies
+    # nothing, so it counts as absent.
+    return s if s[:4].isdigit() and s[:4] != "0000" else ""
+
+
+def header(path):
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(HEADER_BYTES)
+    except Exception:
+        return None
+
+
 # Paths arrive NUL-separated on stdin, and each result carries its path back so
-# the caller never has to trust that the two lists stayed in step.
+# the caller never has to trust that the two lists stayed in step. With the
+# argument "taken" the answer is the capture time instead of the coordinates,
+# code 0 when there is one and 2 when there is not.
 #
 # Field order matters. Tab is an IFS whitespace character, so bash `read`
 # collapses a run of them into one separator — putting the frequently-empty
 # coords between the code and the path would shift the path into the coords
 # variable for every file without coordinates, which is most of them. The field
 # that can be empty goes last, where losing it costs nothing.
+mode = sys.argv[1] if len(sys.argv) > 1 else "gps"
 data = sys.stdin.buffer.read()
 paths = [p for p in data.split(b"\x00") if p]
 out = []
 for raw in paths:
     p = raw.decode("utf-8", "surrogateescape")
-    code, coords = verdict(p)
-    out.append("%d\t%s\t%s" % (code, p, coords))
+    d = header(p)
+    if mode == "taken":
+        t = taken(d) if d is not None else ""
+        code, value = (0, t) if t else (2, "")
+    else:
+        code, value = verdict(d) if d is not None else (2, "")
+    out.append("%d\t%s\t%s" % (code, p, value))
 sys.stdout.write("\n".join(out) + ("\n" if out else ""))
 '
 
@@ -1125,11 +1126,31 @@ has_gps() {
     esac
 }
 
+# One file's EXIF DateTimeOriginal, as written. Returns 1 when it has none.
+capture_time() {
+    local line
+    line=$(printf '%s\0' "$1" | python3 -c "$GPS_PY" taken 2>/dev/null) || return 1
+    [[ "${line%%$'\t'*}" == 0 ]] || return 1
+    printf '%s' "${line##*$'\t'}"
+}
+
+# Whether a card file is the archived photo it shares a name with, rather than
+# another shot that reused the name after the camera's file counter was reset or
+# wrapped at 9999. The capture time is the identity: adding coordinates leaves
+# it alone, and one body cannot give two shots both the same name and the same
+# second. A file with no capture time cannot be matched, so it never is.
+same_shot() {
+    local a b
+    a=$(capture_time "$1") || return 1
+    b=$(capture_time "$2") || return 1
+    [[ "$a" == "$b" ]]
+}
+
 # Many files, in a single interpreter. The review has to classify every card-
 # resident still on a cold ledger — around 3000 files here — and at ~30 ms of
 # Python startup each, per-file invocation would cost more than the interpreter
 # spends actually reading the images. Paths in NUL-separated on stdin, lines of
-# "code<TAB>coords<TAB>path" out.
+# "code<TAB>path<TAB>coords" out.
 has_gps_batch() {
     python3 -c "$GPS_PY" 2>/dev/null
 }
@@ -1263,7 +1284,7 @@ ccapi_camera_present() {
 
 # ─── Camera helpers ────────────────────────────────────────────────────────────
 usb_camera_present() {
-    gphoto2 --auto-detect 2>/dev/null | grep -qi "$CAMERA_DETECT_NAME"
+    timeout -k 10 "$USB_CALL_TIMEOUT" gphoto2 --auto-detect 2>/dev/null | grep -qi "$CAMERA_DETECT_NAME"
 }
 
 # Look a MAC up in the neighbour table. Empty output means "not currently known".
@@ -1343,7 +1364,7 @@ prime_arp_cache() {
 # Resolve CAMERA_IP for this run from the configured MAC. Discovering the
 # address rather than configuring it is what lets the camera stay on DHCP.
 resolve_camera_ip() {
-    local found
+    local found hint lladdr
     # Escape hatch for testing and one-off debugging: supply an address in the
     # environment to skip discovery entirely. Not a config key — normal runs are
     # meant to find the camera by MAC so it can stay on DHCP.
@@ -1358,6 +1379,21 @@ resolve_camera_ip() {
     found=$(ssdp_find_camera "$CAMERA_MAC_HEX" || true)
     if [[ -z "$found" ]]; then
         found=$(mac_to_ip "$CAMERA_MAC")
+    fi
+
+    # The address canon-camera-watch.py last saw the camera announce itself
+    # from: what keeps a run it triggered from coming up empty when the reply to
+    # our own M-SEARCH is lost. Only a hint. One ping makes the kernel resolve
+    # it, and it is used only if the neighbour table then ties it to this MAC.
+    if [[ -z "$found" && -r "$WATCH_HINT_FILE" ]]; then
+        hint=$(head -c 64 "$WATCH_HINT_FILE")
+        hint="${hint%%[[:space:]]*}"
+        if [[ "$hint" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+            ping -c1 -W1 -n "$hint" >/dev/null 2>&1 || true
+            lladdr=$(ip neigh show to "$hint" 2>/dev/null \
+                | awk '{for (i = 1; i < NF; i++) if ($i == "lladdr") {print tolower($(i + 1)); exit}}')
+            [[ "$lladdr" == "$CAMERA_MAC" ]] && found="$hint"
+        fi
     fi
 
     # The sweep is a last resort for a camera that is switched on but does not
@@ -1432,7 +1468,7 @@ build_index_usb() {
     local list raw line num name kb dupes=0 rc=0
     # Capture gphoto2's own status before the pipeline hides it — piping into
     # grep would report grep's status, which is 1 for "no matches" either way.
-    raw=$(gphoto2 --list-files 2>/dev/null) || rc=$?
+    raw=$(timeout -k 10 "$USB_CALL_TIMEOUT" gphoto2 --list-files 2>/dev/null) || rc=$?
     (( rc == 0 )) || return 1
     list=$(printf '%s\n' "$raw" | grep "^#" || true)
 
@@ -1506,7 +1542,7 @@ geo_show_info_usb() {
     (( GEO_SHOW_INFO_BATCH )) || return 1
     (( hi >= lo )) || return 1
 
-    raw=$(gphoto2 --show-info "$lo-$hi" 2>/dev/null) || return 1
+    raw=$(timeout -k 10 "$USB_CALL_TIMEOUT" gphoto2 --show-info "$lo-$hi" 2>/dev/null) || return 1
     name=""
     while IFS= read -r line; do
         if [[ "$line" =~ $SHOW_INFO_NAME_RE ]]; then
@@ -1603,11 +1639,11 @@ STAGING_DIR="$DEST_BASE/$STAGING_NAME"
 # the copy it might replace, and somewhere to keep that copy afterwards. Both
 # live inside DEST_BASE deliberately, matching the existing .deleted/ convention:
 #
-#   - dot-prefixed, so Immich's external-library crawler ignores them;
+#   - dot-prefixed, so photo managers that skip hidden directories never index them;
 #   - inside DEST_BASE, so their basenames still land in LOCAL_SET and a normal
 #     sync never re-downloads a file just because a copy of it sits in here;
 #   - inside DEST_BASE, also because canon-camera-sync.service runs
-#     ProtectSystem=strict with ReadWritePaths=<dest_base>, so anywhere else
+#     ProtectSystem=strict with ReadWritePaths=<CAMERA_SYNC_DEST_DIR>, so anywhere else
 #     would be denied outright under the udev trigger.
 REFRESH_NAME=".refresh"
 REFRESH_DIR="$DEST_BASE/$REFRESH_NAME"
@@ -1660,7 +1696,7 @@ fi
 # local_gps is the cached answer to "does the archived copy have coordinates?",
 # valid only while local_bytes and local_mtime still match the file on disk.
 # Anything that changes the file — including a promotion by this very review,
-# which bumps the mtime for Immich — invalidates it automatically:
+# which bumps the mtime so photo managers re-read it — invalidates it automatically:
 #
 #   yes      coordinates present; nothing to do for this file, ever
 #   no       GPS block reached, no usable latitude/longitude: a candidate
@@ -1671,9 +1707,9 @@ fi
 #   new        never examined on the card
 #   settled    examined; the card copy has no coordinates either. Re-queued only
 #              when the card-side metadata changes.
-#   refused    the card copy has coordinates but is smaller than the local file,
-#              so it is not the same image plus a GPS block. Same re-queue rule
-#              as settled; never retried on its own.
+#   refused    the card copy is not the same image plus a GPS block: it is
+#              smaller than the local file, or a different shot that reused the
+#              name. Same re-queue rule as settled; never retried on its own.
 #   offcard    in the archive but not on the card, so the camera can never
 #              supply coordinates for it. Re-derived from the listing every run.
 #   ambiguous  the basename exists at more than one local path, so there is no
@@ -1685,8 +1721,8 @@ fi
 GEO_LEDGER_VERSION="#geo1"
 GEO_ROW_FIELDS=10          # fields after the name
 GEO_MAX_ATTEMPTS=3
-# Never per file: the ledger is several hundred KB and DEST_BASE is a fuseblk
-# mount on an SMR disk. A SIGKILL then costs at most this many seconds of
+# Never per file: the ledger is several hundred KB and DEST_BASE may be a FUSE
+# mount or a slow SMR disk. A SIGKILL then costs at most this many seconds of
 # progress, and losing progress only costs budget.
 GEO_SAVE_INTERVAL=60
 
@@ -1746,7 +1782,7 @@ geo_header_load() {
 # ledger, never an error: rebuilding costs budget, and budget is recoverable in
 # a way that photos are not.
 geo_ledger_load() {
-    local line n=0 name rest tabs
+    local line name rest tabs
     GEO_ROW=()
     [[ -r "$GEO_LEDGER" ]] || return 0
 
@@ -1761,12 +1797,6 @@ geo_ledger_load() {
             return 0
         fi
         while IFS= read -r line; do
-            n=$(( n + 1 ))
-            if (( n > GEO_LEDGER_MAX_ROWS )); then
-                echo "NOTE: $GEO_NAME/ledger.tsv exceeds $GEO_LEDGER_MAX_ROWS rows — rebuilding it."
-                GEO_ROW=()
-                return 0
-            fi
             name="${line%%$'\t'*}"
             rest="${line#*$'\t'}"
             [[ -n "$name" && "$rest" != "$line" ]] || continue
@@ -1843,31 +1873,11 @@ geo_row_write() {
 # operation on ntfs-3g, so a reader sees either the whole old file or the whole
 # new one — the pattern metrics_emit already uses for the same reason.
 geo_ledger_save() {
-    local tmp now name row state over=0 dropped=0 ts
+    local tmp now name
+    [[ -z "$REPORT_ONLY" ]] || return 0
     (( GEO_LEDGER_DIRTY )) || return 0
     mkdir -p "$GEO_DIR" 2>/dev/null || return 0
     printf -v now '%(%s)T' -1
-
-    # Trim to the cap by discarding rows that are pure bookkeeping before rows
-    # that carry a decision: offcard is re-derived from the listing on every
-    # run, so losing it costs nothing at all.
-    over=$(( ${#GEO_ROW[@]} - GEO_LEDGER_MAX_ROWS ))
-    if (( over > 0 )); then
-        for state in offcard ambiguous settled refused; do
-            (( over > 0 )) || break
-            while IFS=$'\t' read -r ts name; do
-                (( over > 0 )) || break
-                unset 'GEO_ROW[$name]'
-                over=$(( over - 1 ))
-                dropped=$(( dropped + 1 ))
-            done < <(for name in "${!GEO_ROW[@]}"; do
-                         geo_row_read "$name" || true
-                         [[ "$GR_CSTATE" == "$state" ]] || continue
-                         printf '%s\t%s\n' "$GR_CHECKED" "$name"
-                     done | sort -n)
-        done
-        (( dropped > 0 )) && echo "NOTE: ledger over $GEO_LEDGER_MAX_ROWS rows — dropped $dropped re-derivable row(s)."
-    fi
 
     tmp="$GEO_DIR/.ledger.$$.tmp"
     {
@@ -1926,8 +1936,8 @@ geo_wants_run() {
 LAST_DEST_DIR=""
 
 # mkdir only when the month actually changes. Consecutive photos overwhelmingly
-# share a month, and the destination is a fuseblk mount on an SMR disk where
-# every metadata operation is a userspace round trip.
+# share a month, and on a FUSE-mounted destination every metadata operation is
+# a userspace round trip.
 ensure_dest_dir() {
     [[ "$1" == "$LAST_DEST_DIR" ]] && return 0
     mkdir -p "$1" || return 1
@@ -1941,11 +1951,20 @@ ensure_dest_dir() {
 # layout. Returns 0 on success, 2 if the index was stale, 1 otherwise.
 fetch_file_usb() {
     local num="$1" expect="$2" expect_kb="$3"
-    local staged=() src got rel dst bytes min_bytes
+    local staged=() src got rel dst bytes min_bytes limit rc=0
 
     rm -rf "${STAGING_DIR:?}"
     mkdir -p "$STAGING_DIR"
-    gphoto2 --get-file "$num" --filename "$STAGING_DIR/%Y/%m/%f.%C" || return 1
+    if [[ "$expect_kb" =~ ^[0-9]+$ ]] && (( expect_kb > 0 )); then
+        limit=$(( USB_FETCH_MARGIN + expect_kb / 1024 ))
+    else
+        limit="$USB_FETCH_TIMEOUT_UNSIZED"
+    fi
+    timeout -k 10 "$limit" gphoto2 --get-file "$num" --filename "$STAGING_DIR/%Y/%m/%f.%C" || rc=$?
+    if (( rc == 124 || rc == 137 )); then
+        echo "WARNING: '$expect' (#$num) did not arrive within ${limit}s — the transfer stalled."
+    fi
+    (( rc == 0 )) || return 1
 
     mapfile -d '' -t staged < <(find "$STAGING_DIR" -type f -print0)
     if (( ${#staged[@]} != 1 )); then
@@ -2027,8 +2046,8 @@ fetch_file_ccapi() {
     hdr="$STAGING_DIR/.headers"
     # Clear just this file's two artefacts. The staging directory itself is
     # created once per run and wiped by the EXIT trap; tearing it down and
-    # recreating it per file cost two metadata operations each on a fuseblk
-    # mount, for no benefit.
+    # recreating it per file cost two metadata operations each, userspace round
+    # trips on a FUSE mount, for no benefit.
     rm -f "$tmp" "$hdr"
 
     ccapi_curl "$CCAPI_FETCH_TIMEOUT" -D "$hdr" -o "$tmp" "$url" || return 1
@@ -2086,14 +2105,17 @@ fetch_file() {
 #
 #   - the incoming file must carry coordinates the local copy does not, so a
 #     card copy that is no better is discarded rather than written;
-#   - the local copy is moved into a timestamped backup BEFORE anything
-#     overwrites it, and put back if the install then fails;
+#   - it must be the same shot, by capture time, and no smaller, so it is the
+#     local photo plus a GPS block and not some other file of that name;
+#   - the local copy is hard-linked into a timestamped backup BEFORE anything
+#     overwrites it, so the original survives however the install ends;
 #   - the only thing ever deleted is a rejected download, which is a temporary
 #     copy of a file that is still on the card.
 #
 # Returns 0 whether or not it promoted. A card copy with nothing to add is an
 # expected outcome, not a download failure, and must not count towards the
 # retry/abort thresholds.
+#
 # What the most recent refresh_commit did, so a caller can act on the outcome
 # without re-deriving it from counters that several code paths increment.
 REFRESH_LAST_ACTION=""
@@ -2143,6 +2165,15 @@ refresh_commit() {
         return 0
     fi
 
+    if ! same_shot "$DEST_BASE/$rel" "$inc"; then
+        echo "WARNING: the card's $name was taken at a different time from $rel —"
+        echo "         a different photo that reused the name; left alone."
+        rm -f "$inc"
+        REFRESH_LAST_ACTION=refused
+        REFRESH_REFUSED=$(( REFRESH_REFUSED + 1 ))
+        return 0
+    fi
+
     if [[ "$REFRESH_MODE" == probe ]]; then
         echo "  PROBE: the card copy of $name has $coords; the local copy has none."
         echo "  Kept at $inc — nothing was replaced."
@@ -2189,13 +2220,12 @@ refresh_commit() {
     fi
 
     # gphoto2 preserves the camera's timestamp and mv is a rename, so over USB a
-    # promoted file would arrive carrying the very mtime it replaced. Immich
-    # decides whether to re-read EXIF with
-    #   stat.mtime.valueOf() !== asset.fileModifiedAt.valueOf()
-    # and external assets hash as sha1-path, so content changes are invisible to
-    # it — an unchanged mtime means the new coordinates would never be indexed.
-    # 188 of the 388 September files carry such whole-second camera mtimes.
-    # Safe to bump: Immich orders on dateTimeOriginal, re-derived from EXIF.
+    # promoted file would arrive carrying the very mtime it replaced. Photo
+    # managers that index a folder commonly decide whether to re-read a file's
+    # metadata by comparing its mtime, and some identify files by path rather
+    # than content, so an unchanged mtime means the new coordinates would never
+    # be picked up. Safe to bump: the capture date lives in EXIF
+    # DateTimeOriginal, which is also what this script files photos by.
     touch "$DEST_BASE/$rel"
 
     echo "  $name: $coords — replaced (original kept at $REFRESH_NAME/${backup#"$REFRESH_DIR"/})"
@@ -2249,11 +2279,11 @@ GEO_OFFCARD_LIST=()
 #
 # Cold, that is every still in the archive. Warm it is only what this run just
 # downloaded, plus anything the review itself promoted — a promotion bumps the
-# mtime for Immich's benefit, which invalidates the very entry it made stale.
+# mtime for photo managers' benefit, which invalidates the very entry it made stale.
 # That fall-out is deliberate: the file is re-read, found to have coordinates
 # now, and drops out of the candidate set on its own.
 # Read in chunks rather than one batch. Cold, this is every still in the
-# archive — around 1.5 GB off a fuseblk mount on an SMR disk, which is minutes,
+# archive — 256 KiB a still: gigabytes for a large archive, minutes on a slow disk —
 # and a single batch would mean a run killed at minute nine had learnt nothing.
 # Saving between chunks makes the work resumable at the cost of one ledger write
 # per chunk.
@@ -2419,6 +2449,19 @@ geo_classify() {
         geo_row_write "$name"
     done
 
+    # Rows for files that have left the archive, and only those. Every other row
+    # caches a local file's GPS verdict, so the ledger holds one row per still
+    # however large the archive grows; dropping a live row would only make the
+    # next event read that file again. Skipped when the walk found nothing at
+    # all, which is a missing drive far more often than an empty archive.
+    if (( ${#LOCAL_PATH_FOR_NAME[@]} > 0 )); then
+        for name in "${!GEO_ROW[@]}"; do
+            [[ -n "${LOCAL_PATH_FOR_NAME[$name]+x}" ]] && continue
+            unset 'GEO_ROW[$name]'
+            GEO_LEDGER_DIRTY=1
+        done
+    fi
+
     # Free re-arm: if the card's whole-KB sizes have moved for several files at
     # once then something rewrote them, which is exactly the evidence a written-
     # off premise was waiting for.
@@ -2486,24 +2529,28 @@ geo_card_info() {
 # this in a subshell, and GEO_SNIFF_USED and the byte tally would be discarded
 # with it — leaving the promote step convinced it already had the whole file.
 #
-# Returns 0 coordinates found, 1 none, 2 the check could not be completed.
+# Returns 0 coordinates found, 1 none, 2 the check could not be completed, and
+# 3 when the card file is a different shot that reused the name (see same_shot).
 GEO_SNIFF_USED=0
 GEO_CARD_COORDS=""
 geo_card_gps() {
     local name="$1" loc="${LOC_FOR_NAME[$1]:-}" bytes rc
+    local here="$DEST_BASE/${LOCAL_PATH_FOR_NAME[$1]:-}"
     GEO_SNIFF_USED=0
     GEO_CARD_COORDS=""
-    [[ -n "$loc" ]] || return 2
+    [[ -n "$loc" && -n "${LOCAL_PATH_FOR_NAME[$1]:-}" ]] || return 2
 
     if [[ "$ACTIVE_TRANSPORT" == ccapi && "$GEO_RANGE_CCAPI" == yes ]]; then
         bytes=$(ccapi_sniff "$loc") || return 2
         G_BYTES=$(( G_BYTES + bytes ))
         GEO_SNIFF_USED=1
         GEO_CARD_COORDS=$(has_gps "$GEO_SNIFF_FILE") && rc=0 || rc=$?
+        # The sniff holds the whole EXIF header, so it can say which shot it
+        # is as well as whether it has coordinates.
+        (( rc <= 1 )) && ! same_shot "$here" "$GEO_SNIFF_FILE" && rc=3
         rm -f "$GEO_SNIFF_FILE" "$GEO_SNIFF_FILE.headers"
         case "$rc" in
-            0) return 0 ;;
-            1) return 1 ;;
+            0|1|3) return "$rc" ;;
             *) return 2 ;;
         esac
     fi
@@ -2516,9 +2563,10 @@ geo_card_gps() {
     bytes=$(stat -c %s "$QUARANTINE_DIR/$name" 2>/dev/null) || bytes=0
     G_BYTES=$(( G_BYTES + bytes ))
     GEO_CARD_COORDS=$(has_gps "$QUARANTINE_DIR/$name") && rc=0 || rc=$?
+    (( rc <= 1 )) && ! same_shot "$here" "$QUARANTINE_DIR/$name" && rc=3
     case "$rc" in
         0) return 0 ;;
-        1) rm -f "$QUARANTINE_DIR/$name"; return 1 ;;
+        1|3) rm -f "$QUARANTINE_DIR/$name"; return "$rc" ;;
         *) rm -f "$QUARANTINE_DIR/$name"; return 2 ;;
     esac
 }
@@ -2613,6 +2661,14 @@ geo_check_one() {
             GR_CSTATE=settled
             GR_ATTEMPTS=0
             ;;
+        3)
+            # Not this photo at all, so it says nothing about whether the camera
+            # adds coordinates later: neither a hit nor a miss. Terminal until the
+            # card file changes, like a refusal.
+            echo "  $name: the card file of that name is a different photo — left alone."
+            GR_CSTATE=refused
+            GR_ATTEMPTS=0
+            ;;
         *)
             G_ERRORS=$(( G_ERRORS + 1 ))
             GR_CSTATE=error
@@ -2698,8 +2754,9 @@ geo_tier3_budget() {
     esac
     case "$GEO_PREMISE" in
         # Nothing has ever been seen to gain coordinates. Spend a handful of
-        # checks to find out, not a full budget: on this archive 93% of stills
-        # have an empty GPS block, so a miss is the base rate and proves nothing.
+        # checks to find out, not a full budget: in the archive this was built
+        # against 93% of stills have an empty GPS block, so a miss is the base
+        # rate and proves nothing.
         unknown)   (( base > GEO_PROBE_FILES )) && base="$GEO_PROBE_FILES" ;;
         # Established that it does not happen. The rotation still runs, but
         # nothing expensive does until that rotation finds evidence.
@@ -2721,11 +2778,45 @@ geo_report() {
     return 0
 }
 
+# CAMERA_SYNC_GEO=status: where the archive stood after the last review, from
+# the ledger alone. Runs before the camera is looked for and reads no photo, so
+# it answers even with the camera off.
+geo_status() {
+    local name when
+    geo_ledger_load
+    GEO_STILLS=0; GEO_GEOTAGGED=0; GEO_CANDIDATES=0; GEO_SETTLED=0
+    GEO_OFFCARD=0; GEO_AMBIGUOUS=0; GEO_UNREADABLE=0
+    for name in "${!GEO_ROW[@]}"; do
+        geo_row_read "$name" || continue
+        GEO_STILLS=$(( GEO_STILLS + 1 ))
+        case "$GR_CSTATE" in
+            geotagged)       GEO_GEOTAGGED=$(( GEO_GEOTAGGED + 1 )) ;;
+            settled|refused) GEO_SETTLED=$(( GEO_SETTLED + 1 )) ;;
+            offcard)         GEO_OFFCARD=$(( GEO_OFFCARD + 1 )) ;;
+            ambiguous)       GEO_AMBIGUOUS=$(( GEO_AMBIGUOUS + 1 )) ;;
+            *)  if [[ "$GR_LGPS" == no ]]; then
+                    GEO_CANDIDATES=$(( GEO_CANDIDATES + 1 ))
+                else
+                    GEO_UNREADABLE=$(( GEO_UNREADABLE + 1 ))
+                fi ;;
+        esac
+    done
+    if (( GEO_LAST_PASS_TS > 0 )); then
+        printf -v when '%(%Y-%m-%d %H:%M)T' "$GEO_LAST_PASS_TS"
+        echo "As of the last complete review, $when:"
+    else
+        echo "No review has completed yet; this is the ledger as it stands:"
+    fi
+    geo_report
+    echo "  partial downloads over Wi-Fi: $GEO_RANGE_CCAPI"
+}
+
 # The files the camera can never fix. Written out as a work queue rather than
 # left as a number: these can only be geotagged from a recorded track, and this
 # is the input list for doing that.
 geo_write_offcard() {
     local tmp="$GEO_DIR/.unreachable.$$.tmp"
+    [[ -z "$REPORT_ONLY" ]] || return 0
     mkdir -p "$GEO_DIR" 2>/dev/null || return 0
     if (( ${#GEO_OFFCARD_LIST[@]} == 0 )); then
         rm -f "$GEO_UNREACHABLE" 2>/dev/null || true
@@ -2775,10 +2866,12 @@ geo_phase() {
 
     GEO_ACTIVE=1
     G_RAN=1
-    mkdir -p "$GEO_DIR" || { echo "NOTE: cannot create $GEO_NAME/ — skipping the geotag review."; GEO_ACTIVE=0; return 0; }
-    # A write target orphaned by a run that was killed mid-save. Only ever ours:
-    # the name carries a pid and the flock guarantees no sibling run.
-    rm -f "$GEO_DIR"/.ledger.*.tmp 2>/dev/null || true
+    if [[ -z "$REPORT_ONLY" ]]; then
+        mkdir -p "$GEO_DIR" || { echo "NOTE: cannot create $GEO_NAME/ — skipping the geotag review."; GEO_ACTIVE=0; return 0; }
+        # A write target orphaned by a run that was killed mid-save. Only ever
+        # ours: the name carries a pid and the flock guarantees no sibling run.
+        rm -f "$GEO_DIR"/.ledger.*.tmp 2>/dev/null || true
+    fi
 
     geo_ledger_load
 
@@ -2803,9 +2896,13 @@ geo_phase() {
     geo_report
     geo_write_offcard
 
-    if (( GEO_STATUS_ONLY )); then
-        geo_ledger_save
-        geo_publish
+    # Answered from what is already known, before the metadata probes and the
+    # Range check below, which would mean talking to the camera.
+    if (( GEO_PLAN_ONLY )); then
+        budget=$(geo_tier3_budget)
+        echo "PLAN: would examine up to $budget of ${#GEO_QUEUE[@]} candidate(s),"
+        echo "      and re-probe up to $GEO_REARM_PROBE_FILES of ${#GEO_ROTATION[@]} settled file(s)."
+        (( ${#GEO_QUEUE[@]} > 0 )) && printf '  %s\n' "${GEO_QUEUE[@]:0:$(( budget > 0 ? budget : 0 ))}"
         GEO_ACTIVE=0
         return 0
     fi
@@ -2840,15 +2937,6 @@ geo_phase() {
     fi
 
     budget=$(geo_tier3_budget)
-    if (( GEO_PLAN_ONLY )); then
-        echo "PLAN: would examine up to $budget of ${#GEO_QUEUE[@]} candidate(s),"
-        echo "      and re-probe up to $GEO_REARM_PROBE_FILES of ${#GEO_ROTATION[@]} settled file(s)."
-        (( ${#GEO_QUEUE[@]} > 0 )) && printf '  %s\n' "${GEO_QUEUE[@]:0:$(( budget > 0 ? budget : 0 ))}"
-        geo_ledger_save
-        geo_publish
-        GEO_ACTIVE=0
-        return 0
-    fi
 
     case "$ACTIVE_TRANSPORT" in
         usb)   deadline="$GEO_BUDGET_SECONDS_USB" ;;
@@ -3035,9 +3123,15 @@ if [[ -n "${CAMERA_SYNC_GEO_FAKE_CARD:-}" ]]; then
     }
 fi
 
+# ─── CAMERA_SYNC_GEO=status ────────────────────────────────────────────────────
+if (( GEO_STATUS_ONLY )); then
+    geo_status
+    exit 0
+fi
+
 # ─── Detect camera ─────────────────────────────────────────────────────────────
 # USB: gphoto2 auto-detect, checking for the camera brand name.
-# Change CAMERA_DETECT_NAME in config.yml if you use a non-Canon camera.
+# Set CAMERA_SYNC_DETECT_NAME if you use a non-Canon camera.
 # ccapi: a TCP probe of the camera's CCAPI port (see camera_present).
 M_PHASE=detect
 metrics_tick
@@ -3048,7 +3142,7 @@ if ! resolve_transport; then
     fi
     if [[ "$TRANSPORT" != usb ]]; then
         if [[ -z "$CAMERA_MAC" ]]; then
-            echo "  Wi-Fi: no camera_mac set in config.yml, so nothing to look for."
+            echo "  Wi-Fi: CAMERA_SYNC_MAC is not set, so nothing to look for."
         elif [[ -z "$CAMERA_IP" ]]; then
             echo "  Wi-Fi: MAC $CAMERA_MAC is not on this network."
             echo "         Switch the camera on and check it has joined Wi-Fi."
@@ -3150,15 +3244,17 @@ fi
 if [[ -z "$REFRESH_MODE" && "$RESCAN" != 1 ]] \
    && (( CAMERA_COUNT == LAST_COUNT )) && [[ "$LAST_CAMERA_FILE" == "$LAST_FILE" ]]; then
     echo "No new files ($CAMERA_COUNT on camera, all previously synced)."
-    M_SYNC_OK=1
     NOTHING_NEW=1
-    geo_wants_run 1 || exit 0
+    if ! geo_wants_run 1; then
+        M_SYNC_OK=1
+        exit 0
+    fi
     echo "Continuing to the geotag review."
 fi
 
 # Only now touch the destination drive: a run triggered with no camera attached
 # should fail on the detect check above, not on creating directories here.
-mkdir -p "$STAGING_DIR"
+[[ -n "$REPORT_ONLY" ]] || mkdir -p "$STAGING_DIR"
 
 # Cleared at the start of a run rather than by the EXIT trap, for the same
 # reason STAGING_DIR has a fixed name: an orphaned directory is tidied by the
@@ -3173,7 +3269,7 @@ fi
 # ─── Work out what is missing ──────────────────────────────────────────────────
 # Build set of local filenames for fast lookup. Anything under the staging
 # directory is in-flight, not synced, so it must not count as present — matched
-# on the relative path as a plain string, since a dest_base containing glob
+# on the relative path as a plain string, since a DEST_BASE containing glob
 # metacharacters would defeat find's -path pattern.
 #
 # Refresh mode additionally needs to know WHERE each local file is, so it can
@@ -3184,7 +3280,7 @@ fi
 # sync still never re-downloads them — but a refresh must never rewrite,
 # resurrect or back up anything in there. Skipping every dot-directory rather
 # than naming .deleted/ keeps that true for whatever else gets parked in one,
-# and matches the set Immich's external-library crawler indexes.
+# and matches what photo managers that skip hidden directories index.
 declare -A LOCAL_SET
 declare -A LOCAL_PATH_FOR_NAME
 declare -A AMBIGUOUS_NAME
@@ -3273,6 +3369,11 @@ if [[ -n "$REFRESH_MODE" ]]; then
         MISSING_NAMES=("${MISSING_NAMES[0]}")
         echo "  probe: fetching only ${MISSING_NAMES[0]}."
     fi
+elif (( NOTHING_NEW )); then
+    # Let through for the review only. The card has not changed since the last
+    # complete sync, so a file absent locally was removed from the archive after
+    # it, and bringing files back is CAMERA_SYNC_RESCAN's job alone.
+    :
 else
     for name in "${CAMERA_NAMES[@]}"; do
         if [[ -z "${LOCAL_SET[$name]+x}" ]]; then
@@ -3292,8 +3393,8 @@ SYNCED_LAST_FILE="$LAST_CAMERA_FILE"
 
 M_RUN_TOTAL=${#MISSING_NAMES[@]}
 M_PHASE=download
-# Hard emit, not a tick: this publishes run_files_queued, the denominator the
-# progress gauge divides by. Suppressing it would leave the dashboard at 0/0
+# Hard emit, not a tick: this publishes run_files_queued, the denominator any
+# progress display divides by. Suppressing it would leave that display at 0/0
 # for the first stretch of a long download.
 metrics_emit
 
@@ -3311,6 +3412,14 @@ if [[ "${DRY_RUN:-0}" == 1 ]]; then
     exit 0
 fi
 
+# CAMERA_SYNC_GEO=plan: what this event would download, then what the review
+# would look at, with nothing done about either.
+if (( GEO_PLAN_ONLY )); then
+    echo "PLAN: would download ${#MISSING_NAMES[@]} new file(s) first."
+    geo_phase "$NOTHING_NEW" || true
+    exit 0
+fi
+
 # ─── Download ──────────────────────────────────────────────────────────────────
 ABORTED=0
 FAILED=()
@@ -3318,7 +3427,7 @@ FAILED=()
 if [[ ${#MISSING_NAMES[@]} -eq 0 ]]; then
     if [[ -n "$REFRESH_MODE" ]]; then
         echo "Nothing to refresh: no local file in scope is missing coordinates."
-    else
+    elif (( ! NOTHING_NEW )); then
         echo "All $CAMERA_COUNT files already exist locally."
     fi
 else
@@ -3432,7 +3541,7 @@ else
         fi
         echo "State file NOT updated — next run will retry."
         # Only worth walking the archive if something was actually written to it.
-        if (( M_RUN_DOWNLOADED > 0 )); then
+        if (( M_RUN_DOWNLOADED > 0 || REFRESH_PROMOTED > 0 )); then
             chown -R "$OWNER_USER:$OWNER_GROUP" "$DEST_BASE"
         fi
         exit 1
@@ -3452,7 +3561,7 @@ if [[ -n "$REFRESH_MODE" ]]; then
 elif (( NOTHING_NEW )); then
     # Identical bytes to what is already there. Skipped rather than rewritten
     # because this path is now reached by every poll that goes on to a review,
-    # and DEST_BASE is a fuseblk mount where even that costs a round trip.
+    # and on a FUSE-mounted DEST_BASE even that costs a round trip.
     :
 else
     echo "${SYNCED_COUNT}:${SYNCED_LAST_FILE}" > "$STATE_FILE"
@@ -3476,11 +3585,12 @@ fi
 
 # Set ownership so the non-root user can access the downloaded files.
 #
-# Guarded, because the quick exit above now falls through to here. Unguarded
-# this would walk and chown every file in the archive on every poll, several
-# times an hour, on a fuseblk mount over an SMR disk — for runs that changed
-# nothing at all.
-if (( M_RUN_DOWNLOADED > 0 || G_PROMOTED > 0 )); then
+# Guarded, because the quick exit above falls through to here. Unguarded this
+# would walk and chown every file in the archive on every poll, several times an
+# hour, on what may be a slow disk — for runs that changed nothing at all.
+# REFRESH_PROMOTED counts every file refresh_commit installed, from a manual
+# refresh or the geotag review; each arrives root-owned from the download.
+if (( M_RUN_DOWNLOADED > 0 || REFRESH_PROMOTED > 0 )); then
     chown -R "$OWNER_USER:$OWNER_GROUP" "$DEST_BASE"
 fi
 
@@ -3497,7 +3607,7 @@ if [[ -n "$REFRESH_MODE" ]]; then
     else
         echo "  $REFRESH_PROMOTED file(s) replaced; originals under $REFRESH_NAME/${BACKUP_DIR#"$REFRESH_DIR"/}"
         echo "  $REFRESH_SKIPPED_NO_GPS left alone (card copy had no coordinates either)."
-        (( REFRESH_REFUSED > 0 )) && echo "  $REFRESH_REFUSED refused (card copy smaller than the local file)."
+        (( REFRESH_REFUSED > 0 )) && echo "  $REFRESH_REFUSED refused (card copy smaller than the local file, or a different photo)."
         echo "  Re-run the same command to resume: a replaced file now has"
         echo "  coordinates and is no longer a candidate."
     fi

@@ -2,25 +2,44 @@
 set -euo pipefail
 
 # ─── Canon Camera Sync — Installer ─────────────────────────────────────────────
-# Reads config.yml and installs the udev rule, systemd service, and sync script.
-# Must be run as root (sudo ./install.sh).
+# Installs the sync script, the udev rule and the systemd units from the
+# settings in /etc/canon-camera-sync/config.env. On the first run that file does
+# not exist: it is created from config.env.example and the installer stops so it
+# can be filled in.
+# Must be run as root (sudo ./install.sh). Safe to re-run after any change.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CONFIG_FILE="$SCRIPT_DIR/config.yml"
-
-# ─── Preflight checks ──────────────────────────────────────────────────────────
 
 if [[ $EUID -ne 0 ]]; then
     echo "ERROR: This script must be run as root. Use: sudo ./install.sh"
     exit 1
 fi
 
-if [[ ! -f "$CONFIG_FILE" ]]; then
-    echo "ERROR: config.yml not found."
-    echo "Copy config.example.yml to config.yml and edit it first:"
-    echo "  cp config.example.yml config.yml"
+# The installed units read the config from its fixed location, and the file
+# decides what root writes and chowns, so it has to be the root-owned one there.
+if [[ -n "${CAMERA_SYNC_CONFIG:-}" && "$CAMERA_SYNC_CONFIG" != /etc/canon-camera-sync/config.env ]]; then
+    echo "ERROR: the installer always uses /etc/canon-camera-sync/config.env;" >&2
+    echo "       CAMERA_SYNC_CONFIG only applies to a manual run of camera-sync.sh." >&2
     exit 1
 fi
+# shellcheck source=load-config.sh
+source "$SCRIPT_DIR/load-config.sh"
+
+# ─── Config file ───────────────────────────────────────────────────────────────
+
+if [[ ! -e "$CONFIG_FILE" ]]; then
+    install -D -m 600 "$SCRIPT_DIR/config.env.example" "$CONFIG_FILE"
+    echo "Created $CONFIG_FILE from config.env.example."
+    echo "Fill in your settings, then run the installer again:"
+    echo "  sudoedit $CONFIG_FILE"
+    echo "  sudo ./install.sh"
+    exit 0
+fi
+# It can hold the CCAPI password, and everything that reads it runs as root.
+# Root-owned as well: the watcher runs without CAP_DAC_OVERRIDE, so root cannot
+# read a 0600 file some other user owns.
+chown root:root "$CONFIG_FILE"
+chmod 600 "$CONFIG_FILE"
 
 if ! command -v gphoto2 &>/dev/null; then
     echo "WARNING: 'gphoto2' is not installed. The sync script will not work without it."
@@ -29,67 +48,63 @@ if ! command -v gphoto2 &>/dev/null; then
     echo "  Arch:          sudo pacman -S gphoto2"
 fi
 
-# Parse a value from flat YAML (key: value). Strips comments and quotes.
-yml_get() {
-    local val
-    val=$(grep -E "^${1}:" "$CONFIG_FILE" | head -1 | sed "s/^${1}:[[:space:]]*//" | sed 's/[[:space:]]*#.*//' | sed 's/^["'\'']\(.*\)["'\'']$/\1/')
-    echo "$val"
-}
+load_config || exit 1
+read_settings
+check_settings || exit 1
 
-# ─── Read configuration ────────────────────────────────────────────────────────
+# ─── Validate what goes into generated files ───────────────────────────────────
+# These values are written into the udev rule and the unit files. systemd splits
+# unit settings on whitespace, treats quotes and '\' as escapes, and expands '%'
+# specifiers and, in ExecStart=, '$'; the sed substitution below treats '|', '&'
+# and '\' specially. A path containing any of those cannot be installed safely.
 
-VENDOR_ID="$(yml_get camera_vendor_id)"
-PRODUCT_ID="$(yml_get camera_product_id)"
-SCRIPT_INSTALL_DIR="$(yml_get script_dir)"
-PRE_DELAY="$(yml_get pre_delay_seconds)"
-DEST_BASE="$(yml_get dest_base)"
-
-if [[ "$DEST_BASE" == "/path/to/your/photo/destination" ]]; then
-    echo "ERROR: config.yml still has placeholder values. Edit it before installing."
-    exit 1
+VENDOR_ID="${VENDOR_ID,,}"
+PRODUCT_ID="${PRODUCT_ID,,}"
+bad=0
+if ! [[ "$VENDOR_ID" =~ ^[0-9a-f]{4}$ ]]; then
+    echo "ERROR: CAMERA_SYNC_USB_VENDOR_ID must be 4 hex digits, e.g. 04a9 (got '$VENDOR_ID')." >&2; bad=1
 fi
-
-# ─── Validate configuration values ───────────────────────────────────────────
-# Prevent injection via crafted config.yml values used in generated files.
-
-if ! [[ "$VENDOR_ID" =~ ^[0-9a-fA-F]{4}$ ]]; then
-    echo "ERROR: camera_vendor_id must be a 4-character hex string (e.g. 04a9)."
-    exit 1
-fi
-if ! [[ "$PRODUCT_ID" =~ ^[0-9a-fA-F]{4}$ ]]; then
-    echo "ERROR: camera_product_id must be a 4-character hex string (e.g. 32f9)."
-    exit 1
+if ! [[ "$PRODUCT_ID" =~ ^[0-9a-f]{4}$ ]]; then
+    echo "ERROR: CAMERA_SYNC_USB_PRODUCT_ID must be 4 hex digits, e.g. 32f9 (got '$PRODUCT_ID')." >&2; bad=1
 fi
 if ! [[ "$PRE_DELAY" =~ ^[0-9]+$ ]]; then
-    echo "ERROR: pre_delay_seconds must be a positive integer."
-    exit 1
+    echo "ERROR: CAMERA_SYNC_USB_DELAY_SECONDS must be a whole number of seconds (got '$PRE_DELAY')." >&2; bad=1
 fi
-if [[ "$SCRIPT_INSTALL_DIR" != /* ]]; then
-    echo "ERROR: script_dir must be an absolute path."
-    exit 1
-fi
-if [[ "$SCRIPT_INSTALL_DIR" == *".."* || "$SCRIPT_INSTALL_DIR" == *";"* || "$SCRIPT_INSTALL_DIR" == *"&"* ]]; then
-    echo "ERROR: script_dir contains invalid characters."
-    exit 1
-fi
-if [[ "$DEST_BASE" != /* ]]; then
-    echo "ERROR: dest_base must be an absolute path."
-    exit 1
-fi
+for setting in "CAMERA_SYNC_DEST_DIR=$DEST_BASE" "CAMERA_SYNC_INSTALL_DIR=$SCRIPT_INSTALL_DIR" \
+               "CAMERA_SYNC_METRICS_DIR=$METRICS_DIR"; do
+    path="${setting#*=}"
+    if [[ "$path" != /* || "$path" == *[[:space:][:cntrl:]%\$\\\|\&\"\']* \
+          || "$path" =~ (^|/)\.\.(/|$) ]]; then
+        echo "ERROR: ${setting%%=*} must be an absolute path without spaces, '..'" >&2
+        echo "       or any of % \$ \\ | & \" ' (got '$path')." >&2
+        bad=1
+    fi
+done
+(( bad == 0 )) || exit 1
 
 echo "Installing canon-camera-sync..."
+echo "  Config:       $CONFIG_FILE"
 echo "  Vendor ID:    $VENDOR_ID"
 echo "  Product ID:   $PRODUCT_ID"
 echo "  Script dir:   $SCRIPT_INSTALL_DIR"
 echo "  Destination:  $DEST_BASE"
+echo "  Wi-Fi:        ${CAMERA_MAC:-off (CAMERA_SYNC_MAC is not set)}"
 echo ""
 
 # ─── Install script files ──────────────────────────────────────────────────────
 
-mkdir -p "$SCRIPT_INSTALL_DIR"
-cp "$SCRIPT_DIR/camera-sync.sh" "$SCRIPT_INSTALL_DIR/camera-sync.sh"
-cp "$SCRIPT_DIR/config.yml" "$SCRIPT_INSTALL_DIR/config.yml"
-chmod +x "$SCRIPT_INSTALL_DIR/camera-sync.sh"
+# Write a new file and rename it over the old one. A sync running right now keeps
+# reading the file it started with; copying over it in place would change the
+# bytes under a bash process that reads its script as it goes.
+install_file() {
+    local mode="$1" src="$2" dst="$3"
+    install -m "$mode" "$src" "$dst.new.$$"
+    mv -f "$dst.new.$$" "$dst"
+}
+
+install -d -m 755 "$SCRIPT_INSTALL_DIR"
+install_file 755 "$SCRIPT_DIR/camera-sync.sh" "$SCRIPT_INSTALL_DIR/camera-sync.sh"
+install_file 644 "$SCRIPT_DIR/load-config.sh" "$SCRIPT_INSTALL_DIR/load-config.sh"
 echo "  [OK] Script installed to $SCRIPT_INSTALL_DIR/"
 
 # ─── Generate and install udev rule ────────────────────────────────────────────
@@ -97,54 +112,20 @@ echo "  [OK] Script installed to $SCRIPT_INSTALL_DIR/"
 UDEV_RULE="/etc/udev/rules.d/99-canon-camera-sync.rules"
 cat > "$UDEV_RULE" <<EOF
 # Auto-generated by install.sh — do not edit manually.
-# To change, edit config.yml and re-run: sudo ./install.sh
+# To change, edit $CONFIG_FILE and re-run: sudo ./install.sh
 ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="$VENDOR_ID", ATTR{idProduct}=="$PRODUCT_ID", MODE="0660", GROUP="plugdev", TAG+="systemd", ENV{SYSTEMD_WANTS}="canon-camera-sync.service"
 EOF
 echo "  [OK] udev rule installed to $UDEV_RULE"
 
-# ─── Generate and install systemd service ──────────────────────────────────────
+# ─── Generate and install systemd units ────────────────────────────────────────
+# Generated from the checked-in templates so each unit's hardening set exists in
+# exactly one place. Only the @MARKER@ values are substituted, and each has been
+# validated above, so nothing unvalidated reaches a unit file.
 
-# Where camera-sync.sh writes its Prometheus metrics. Kept in step with the
-# default inside camera-sync.sh (CANON_SYNC_METRICS_DIR overrides both).
-METRICS_DIR="/var/lib/node_exporter/textfile_collector"
-SERVICE_FILE="/etc/systemd/system/canon-camera-sync.service"
-# Generated from the checked-in template so the hardening set exists in exactly
-# one place. Only the four @MARKER@ values are substituted, and each has already
-# been validated above — nothing unvalidated reaches the unit file.
-TEMPLATE="$SCRIPT_DIR/camera-sync.service"
-if [[ ! -f "$TEMPLATE" ]]; then
-    echo "ERROR: unit template not found at $TEMPLATE"
-    exit 1
-fi
-sed -e "s|@PRE_DELAY@|$PRE_DELAY|g" \
-    -e "s|@SCRIPT_DIR@|$SCRIPT_INSTALL_DIR|g" \
-    -e "s|@DEST_BASE@|$DEST_BASE|g" \
-    -e "s|@METRICS_DIR@|$METRICS_DIR|g" \
-    "$TEMPLATE" > "$SERVICE_FILE"
-if grep -q '@[A-Z_]*@' "$SERVICE_FILE"; then
-    echo "ERROR: unsubstituted markers left in $SERVICE_FILE:"
-    grep -o '@[A-Z_]*@' "$SERVICE_FILE" | sort -u
-    exit 1
-fi
-echo "  [OK] systemd service installed to $SERVICE_FILE"
-
-# ─── Generate and install the Wi-Fi event path ─────────────────────────────────
-# Three more units, all optional in the sense that the USB path works without
-# them — but without them there IS no Wi-Fi path, and "the sync runs when the
-# camera comes online" is only half true. They were previously left to a set of
-# install commands in the README, which meant a fresh install silently had no
-# wireless trigger at all.
-#
-# canon-camera-watch.service is the event source: it listens for the camera's
-# SSDP announcement and starts the sync the moment the camera joins the network.
-# The timer is the backstop for an announcement lost to multicast.
-#
-# RequiresMountsFor needs the mount point holding dest_base, not dest_base
-# itself, so systemd waits for the photo drive rather than a directory on it.
-#
-# dest_base is not created until further down, and on a fresh install it does
-# not exist yet — findmnt cannot resolve a path that is not there. Walk up to
-# the deepest ancestor that does exist and ask about that instead; on an
+# RequiresMountsFor needs the mount point holding the destination, not the
+# destination itself, so systemd waits for the photo drive rather than a
+# directory on it. On a fresh install the destination does not exist yet and
+# findmnt cannot resolve it, so walk up to the deepest ancestor that does: on an
 # already-mounted drive that is the drive, and before the first install it
 # degrades to / rather than failing.
 MOUNT_PROBE="$DEST_BASE"
@@ -153,11 +134,6 @@ while [[ -n "$MOUNT_PROBE" && ! -d "$MOUNT_PROBE" ]]; do
 done
 [[ -n "$MOUNT_PROBE" ]] || MOUNT_PROBE=/
 DEST_MOUNT="$(findmnt -no TARGET --target "$MOUNT_PROBE" 2>/dev/null || echo /)"
-if [[ "$DEST_MOUNT" == "/" ]]; then
-    echo "  [!!] dest_base is not on a separate mount; the Wi-Fi unit will not"
-    echo "       wait for a drive before running. Re-run install.sh once the"
-    echo "       photo drive is mounted if that is not what you want."
-fi
 
 install_unit() {
     local template="$SCRIPT_DIR/$1" target="/etc/systemd/system/$2"
@@ -179,54 +155,65 @@ install_unit() {
     echo "  [OK] $2 installed"
 }
 
-CAMERA_MAC="$(yml_get camera_mac)"
+install_unit camera-sync.service canon-camera-sync.service
+
+# ─── The Wi-Fi event path ──────────────────────────────────────────────────────
+# Three more units, installed only with CAMERA_SYNC_MAC set: the USB path works
+# without them, and without a MAC camera-sync.sh has no Wi-Fi transport anyway.
+# canon-camera-watch.service is the event source, starting a sync when the
+# camera announces itself over SSDP; the timer is the backstop for an
+# announcement lost to multicast. Clearing the MAC and re-running removes them,
+# since a watcher with no MAC to watch for would only fail and restart.
+
+WIFI_UNIT_FILES=(
+    /etc/systemd/system/canon-camera-watch.service
+    /etc/systemd/system/canon-camera-sync-wifi.service
+    /etc/systemd/system/canon-camera-sync-wifi.timer
+)
+WIFI_UNITS=0
 if [[ -n "$CAMERA_MAC" ]]; then
-    install -m755 "$SCRIPT_DIR/canon-camera-watch.py" "$SCRIPT_INSTALL_DIR/"
+    if [[ "$DEST_MOUNT" == "/" ]]; then
+        echo "  [!!] CAMERA_SYNC_DEST_DIR is not on a separate mount; the Wi-Fi unit will"
+        echo "       not wait for a drive before running. Re-run install.sh once the"
+        echo "       photo drive is mounted if that is not what you want."
+    fi
+    install_file 755 "$SCRIPT_DIR/canon-camera-watch.py" "$SCRIPT_INSTALL_DIR/canon-camera-watch.py"
     install_unit camera-sync-wifi.service   canon-camera-sync-wifi.service
     install_unit camera-sync-wifi.timer     canon-camera-sync-wifi.timer
     install_unit canon-camera-watch.service canon-camera-watch.service
     WIFI_UNITS=1
 else
-    # No MAC means the Wi-Fi transport is disabled in camera-sync.sh anyway, so
-    # installing units that can only ever report "no camera_mac set" would be
-    # noise. Set camera_mac and re-run this script to turn the path on.
-    echo "  [--] Wi-Fi units skipped: camera_mac is not set in config.yml"
-    WIFI_UNITS=0
+    installed=0
+    for f in "${WIFI_UNIT_FILES[@]}"; do [[ -e "$f" ]] && installed=1; done
+    if (( installed )); then
+        systemctl disable --now canon-camera-watch.service canon-camera-sync-wifi.timer >/dev/null 2>&1 || true
+        systemctl stop canon-camera-sync-wifi.service >/dev/null 2>&1 || true
+        rm -f "${WIFI_UNIT_FILES[@]}" "$SCRIPT_INSTALL_DIR/canon-camera-watch.py"
+        echo "  [OK] Wi-Fi units removed: CAMERA_SYNC_MAC is not set"
+    else
+        echo "  [--] Wi-Fi units skipped: CAMERA_SYNC_MAC is not set"
+    fi
 fi
 
 # ─── Create the metrics directory ──────────────────────────────────────────────
-# node_exporter's textfile collector reads *.prom from here and Prometheus
-# scrapes them, which is what feeds the Grafana dashboard. 0755 is required:
-# node_exporter runs as uid 65534 with cap_drop=ALL, so it can only traverse and
-# read world-readable paths. Harmless to create even if no monitoring stack is
-# installed — the script just writes a file nothing reads.
-mkdir -p "$METRICS_DIR"
-chmod 0755 /var/lib/node_exporter "$METRICS_DIR"
+# node_exporter's textfile collector reads *.prom from here. It commonly runs as
+# an unprivileged user (uid 65534 in the official image) and can then only
+# traverse and read world-readable paths, hence 0755. Harmless with no
+# node_exporter at all: the script just writes a file nothing reads.
+install -d -m 0755 "$METRICS_DIR"
 echo "  [OK] metrics directory ready at $METRICS_DIR"
 
 # ─── Create destination directory ──────────────────────────────────────────────
 
-OWNER_USER="$(yml_get owner_user)"
-OWNER_GROUP="$(yml_get owner_group)"
-
-if ! id -u "$OWNER_USER" &>/dev/null; then
-    echo "ERROR: owner_user '$OWNER_USER' does not exist on this system."
-    exit 1
-fi
-if ! getent group "$OWNER_GROUP" &>/dev/null; then
-    echo "ERROR: owner_group '$OWNER_GROUP' does not exist on this system."
-    exit 1
-fi
-
 mkdir -p "$DEST_BASE"
 chown "$OWNER_USER:$OWNER_GROUP" "$DEST_BASE"
-echo "  [OK] Destination directory created: $DEST_BASE"
+echo "  [OK] Destination directory ready: $DEST_BASE"
 
 # Bookkeeping for the geotag review: what the card looked like the last time
 # each file was examined, plus the list of files the camera can no longer help
-# with. Dot-prefixed so Immich's external-library crawler ignores it, and inside
-# dest_base because the unit's ReadWritePaths= grants write access to nothing
-# else. Created here so a first run does not have to.
+# with. Dot-prefixed so photo managers that skip hidden directories ignore it,
+# and inside the destination because the unit's ReadWritePaths= grants write
+# access to nothing else. Created here so a first run does not have to.
 mkdir -p "$DEST_BASE/.geo"
 chown -R "$OWNER_USER:$OWNER_GROUP" "$DEST_BASE/.geo"
 echo "  [OK] Geotag review state directory ready at $DEST_BASE/.geo"
@@ -238,19 +225,21 @@ systemctl daemon-reload
 echo "  [OK] udev rules and systemd reloaded"
 
 if (( WIFI_UNITS )); then
-    # enable --now on both: the watcher must be listening before the camera is
-    # next switched on, and the timer's OnBootSec only fires at boot.
-    systemctl enable --now canon-camera-watch.service >/dev/null 2>&1 \
-        && echo "  [OK] canon-camera-watch.service enabled (SSDP trigger)" \
-        || echo "  [!!] could not enable canon-camera-watch.service"
+    # The timer's OnBootSec only fires at boot, hence --now. The watcher is
+    # restarted rather than just started: it reads CAMERA_SYNC_MAC once, at
+    # startup, so a running one would keep watching for the previous camera.
     systemctl enable --now canon-camera-sync-wifi.timer >/dev/null 2>&1 \
         && echo "  [OK] canon-camera-sync-wifi.timer enabled (30-minute backstop)" \
         || echo "  [!!] could not enable canon-camera-sync-wifi.timer"
+    { systemctl enable canon-camera-watch.service && systemctl restart canon-camera-watch.service; } >/dev/null 2>&1 \
+        && echo "  [OK] canon-camera-watch.service running (SSDP trigger)" \
+        || echo "  [!!] could not start canon-camera-watch.service"
 fi
 
 echo ""
 echo "Installation complete!"
 echo ""
+echo "Settings live in $CONFIG_FILE (edit with: sudoedit $CONFIG_FILE)."
 echo "Test by connecting your camera, then check logs with:"
 echo "  journalctl -u canon-camera-sync.service -f"
 echo ""

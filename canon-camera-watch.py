@@ -11,8 +11,9 @@ from the interface address:
 
     uuid:00000000-0000-0000-0001-AABBCCDDEEFF  ->  AA:BB:CC:DD:EE:FF
 
-The MAC is read from the same config.yml the sync script uses, so there is only
-ever one source of truth for which camera this host cares about.
+The MAC is CAMERA_SYNC_MAC, read from the environment or the same config file
+the sync script uses, so there is only ever one source of truth for which camera
+to watch for.
 """
 import os
 import re
@@ -24,7 +25,8 @@ import time
 
 SSDP_GROUP = "239.255.255.250"
 SSDP_PORT = 1900
-SYNC_UNIT = os.environ.get("CANON_SYNC_UNIT", "canon-camera-sync-wifi.service")
+SYNC_UNIT = "canon-camera-sync-wifi.service"
+CONFIG = os.environ.get("CAMERA_SYNC_CONFIG", "/etc/canon-camera-sync/config.env")
 # One power-on produces a burst of announcements (8 observed on the M50 II), and
 # the camera re-announces roughly every 15 minutes while it stays switched on.
 # The window has to clear that re-announce, or every powered-on camera triggers
@@ -33,38 +35,77 @@ SYNC_UNIT = os.environ.get("CANON_SYNC_UNIT", "canon-camera-sync-wifi.service")
 # The cost of a long window is narrow: it only delays a power-cycle that happens
 # within it, since a camera that has been off for longer than this fires
 # immediately. The 30-minute timer is the backstop for that case, which is why
-# this sits below it.
-DEBOUNCE_SECONDS = int(os.environ.get("CANON_WATCH_DEBOUNCE", "1200"))
-CONFIG = os.environ.get(
-    "CANON_SYNC_CONFIG",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.yml"),
-)
+# the default sits below it.
+DEFAULT_DEBOUNCE_SECONDS = "1200"
+# The address the camera last announced itself from, for camera-sync.sh to try
+# when its own discovery comes up empty. The directory is the unit's
+# RuntimeDirectory=; a manual run without it simply records nothing.
+HINT_FILE = "/run/canon-camera-watch/camera-ip"
+# How often the multicast membership is renewed. Joining once at startup is not
+# enough: an interface that goes away and comes back, or a new default route,
+# silently ends delivery while the socket itself looks healthy.
+REJOIN_SECONDS = 600
+
+# The rules of load-config.sh, which the shell scripts share: NAME=value lines,
+# '#' comment lines, a value optionally wrapped in single or double quotes that
+# keep a '#' literal, and in an unquoted value a '#' after whitespace starts a
+# comment. A name given twice takes the later value. Nothing is expanded.
+_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
+_QUOTED = re.compile(r"""^(?:'([^']*)'|"([^"]*)")\s*(?:#.*)?$""")
 
 
 def log(msg):
     print(msg, flush=True)
 
 
-def read_camera_mac(path):
-    """Pull camera_mac out of the flat YAML config, normalised to bare hex."""
+def load_config(path):
+    """Return the NAME=value pairs in the config file; ValueError if malformed.
+
+    A missing file is only an error when CAMERA_SYNC_CONFIG named it: at the
+    default path, every setting may come from the environment instead.
+    """
     try:
-        with open(path) as fh:
-            for line in fh:
-                if not line.startswith("camera_mac:"):
-                    continue
-                val = line.split(":", 1)[1]
-                val = val.split("#", 1)[0].strip().strip("\"'")
-                return re.sub(r"[:-]", "", val).lower()
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except FileNotFoundError:
+        if "CAMERA_SYNC_CONFIG" in os.environ:
+            raise ValueError(f"config file {path} does not exist")
+        return {}
     except OSError as exc:
-        log(f"ERROR: cannot read {path}: {exc}")
-    return ""
+        raise ValueError(f"cannot read {path}: {exc}")
+    values = {}
+    for n, line in enumerate(lines, 1):
+        if re.match(r"^\s*(#|$)", line):
+            continue
+        m = _LINE.match(line)
+        if not m:
+            raise ValueError(f"{path} line {n} is not NAME=value")
+        # The value keeps its leading whitespace until the comment is cut, so
+        # that "NAME=   # note" is an empty value, as in load-config.sh.
+        key, raw = m.group(1), m.group(2)
+        val = raw.lstrip()
+        q = _QUOTED.match(val)
+        if q:
+            val = q.group(1) if q.group(1) is not None else q.group(2)
+        elif val[:1] in ("'", '"'):
+            raise ValueError(f"{path} line {n}: unterminated quote, or text after the closing quote")
+        else:
+            val = re.split(r"\s#", raw, maxsplit=1)[0].strip()
+        values[key] = val
+    return values
+
+
+def setting(name, values, default=""):
+    """The environment wins over the file; an empty value means the default."""
+    val = os.environ[name] if name in os.environ else values.get(name, "")
+    return val or default
 
 
 def lan_address():
     """Source address the default route would use.
 
-    This host has around two dozen Docker bridges, so joining the multicast
-    group on an unspecified interface is a coin flip. Connecting a UDP socket
+    A host running Docker or a VPN can have many interfaces, so joining the
+    multicast group on an unspecified interface is a coin flip. Connecting a UDP socket
     makes the kernel consult its own routing table and pick the interface for
     us; no packet is sent, and the address dialled only has to be off-LAN.
     """
@@ -93,7 +134,19 @@ def open_listener(local_ip):
     return s
 
 
+def record_address(ip):
+    """Leave the camera's address where camera-sync.sh looks for it."""
+    tmp = HINT_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="ascii") as fh:
+            fh.write(ip + "\n")
+        os.replace(tmp, HINT_FILE)
+    except OSError:
+        pass
+
+
 def trigger():
+    """Start the sync unit; True if systemd accepted the job."""
     # --no-block matters: the sync unit is Type=oneshot and a full card can take
     # an hour, so a blocking start would stop us listening for the duration.
     try:
@@ -102,17 +155,33 @@ def trigger():
             check=True, capture_output=True, text=True, timeout=30,
         )
         log(f"Triggered {SYNC_UNIT}.")
+        return True
     except subprocess.CalledProcessError as exc:
         log(f"ERROR: could not start {SYNC_UNIT}: {(exc.stderr or '').strip()}")
     except Exception as exc:
         log(f"ERROR: could not start {SYNC_UNIT}: {exc}")
+    return False
 
 
 def main():
-    mac = read_camera_mac(CONFIG)
-    if not mac:
-        log(f"ERROR: no camera_mac in {CONFIG} — nothing to watch for.")
+    try:
+        values = load_config(CONFIG)
+    except ValueError as exc:
+        log(f"ERROR: {exc}")
         return 1
+    raw_mac = setting("CAMERA_SYNC_MAC", values)
+    if not raw_mac:
+        log(f"ERROR: CAMERA_SYNC_MAC is not set (environment or {CONFIG}) — nothing to watch for.")
+        return 1
+    if not re.fullmatch(r"([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}", raw_mac):
+        log(f"ERROR: CAMERA_SYNC_MAC must be a MAC address such as AA:BB:CC:DD:EE:FF (got '{raw_mac}').")
+        return 1
+    mac = re.sub(r"[:-]", "", raw_mac).lower()
+    debounce = setting("CAMERA_SYNC_WATCH_DEBOUNCE_SECONDS", values, DEFAULT_DEBOUNCE_SECONDS)
+    if not debounce.isdigit():
+        log(f"ERROR: CAMERA_SYNC_WATCH_DEBOUNCE_SECONDS must be a whole number of seconds (got '{debounce}').")
+        return 1
+    debounce_seconds = int(debounce)
 
     local_ip = lan_address()
     try:
@@ -124,8 +193,26 @@ def main():
     pretty = ":".join(mac[i:i + 2] for i in range(0, len(mac), 2)).upper()
     log(f"Watching {SSDP_GROUP}:{SSDP_PORT} on {local_ip} for {pretty}.")
     last = 0.0
+    joined = time.monotonic()
+    recorded = ""
 
     while True:
+        if time.monotonic() - joined >= REJOIN_SECONDS:
+            # A fresh socket and a fresh join, on whichever interface the
+            # default route uses now. Opened before the old one closes, so no
+            # announcement falls in between; SO_REUSEADDR lets both bind.
+            new_ip = lan_address()
+            try:
+                new_sock = open_listener(new_ip)
+            except OSError as exc:
+                log(f"ERROR: cannot rejoin {SSDP_GROUP} via {new_ip}: {exc}")
+                return 1
+            sock.close()
+            sock = new_sock
+            joined = time.monotonic()
+            if new_ip != local_ip:
+                log(f"Now listening on {new_ip} (was {local_ip}).")
+                local_ip = new_ip
         try:
             data, addr = sock.recvfrom(4096)
         except socket.timeout:
@@ -149,12 +236,17 @@ def main():
         if not re.search(r"(?im)^NTS:\s*ssdp:alive", text):
             continue
 
+        if addr[0] != recorded:
+            record_address(addr[0])
+            recorded = addr[0]
         now = time.time()
-        if now - last < DEBOUNCE_SECONDS:
+        if now - last < debounce_seconds:
             continue
-        last = now
         log(f"Camera {pretty} is up at {addr[0]}.")
-        trigger()
+        # Only a start systemd accepted silences the burst that follows; after
+        # a failed one, the camera's next announcement tries again.
+        if trigger():
+            last = now
 
     return 0
 

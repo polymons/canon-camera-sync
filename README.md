@@ -7,7 +7,7 @@ on each sync — no duplicates, no re-downloads.
 
 Originally built for the Canon EOS M50 Mark II. The USB path works with **any
 camera supported by [gphoto2](http://gphoto2.org/proj/libgphoto2/support.php)** —
-just update the USB IDs in `config.yml`. The Wi-Fi path uses Canon's CCAPI and so
+just set its USB IDs in the [configuration](#configuration). The Wi-Fi path uses Canon's CCAPI and so
 works with [any Canon body that supports it](#wi-fi-transfer-ccapi).
 
 ## How It Works
@@ -76,8 +76,11 @@ wget -qO- https://raw.githubusercontent.com/polymons/canon-camera-sync/main/setu
 This will:
 1. Download the project
 2. Detect any connected cameras and show their USB IDs
-3. Open `config.yml` in your editor — fill in your values and save
+3. Create `/etc/canon-camera-sync/config.env` and open it in your editor — fill
+   in your values and save (an existing file is opened for review instead)
 4. Install the udev rule, systemd service, and sync script (asks for sudo)
+
+Run the same command again later to change settings and reinstall.
 
 > **Prerequisites:** `wget` and `gphoto2` must be installed first (see below).
 
@@ -129,62 +132,34 @@ Bus 001 Device 015: ID 04a9:32f9 Canon, Inc. Canon Digital Camera
 
 For non-Canon cameras, also change the vendor ID (e.g., Nikon = `04b0`, Sony = `054c`).
 
-#### 3. Configure
+#### 3. Create the config file
 
 ```bash
-cp config.example.yml config.yml
+sudo ./install.sh
 ```
 
-Edit `config.yml` with your values:
+On the first run there is no config yet, so the installer creates
+`/etc/canon-camera-sync/config.env` from [`config.env.example`](config.env.example)
+and stops. Fill in the three required settings (see
+[Configuration](#configuration)):
 
-```yaml
-# Absolute path where downloaded photos will be saved
-dest_base: /home/youruser/Pictures/Canon
-
-# Linux user/group that will own the downloaded files
-owner_user: youruser
-owner_group: youruser
-
-# USB IDs from lsusb (see step 2)
-camera_vendor_id: "04a9"
-camera_product_id: "32f9"
-camera_detect_name: canon
-
-# Where the script gets installed
-script_dir: /opt/canon-camera-sync
-
-# Seconds to wait after USB connect before syncing
-pre_delay_seconds: 5
+```bash
+sudoedit /etc/canon-camera-sync/config.env
 ```
-
-| Field | Description |
-|-------|-------------|
-| `dest_base` | Where to save downloaded photos |
-| `owner_user` / `owner_group` | Your Linux username (for file ownership) |
-| `camera_vendor_id` | USB vendor ID from `lsusb` |
-| `camera_product_id` | USB product ID from `lsusb` (camera-model-specific) |
-| `camera_detect_name` | Brand name used for detection (e.g., `canon`, `nikon`) |
-| `script_dir` | Where the script gets installed on your system |
-| `pre_delay_seconds` | Seconds to wait after USB connect before syncing |
-
-The Wi-Fi keys (`transport`, `camera_mac`, `ccapi_*`) and the `geo_*` keys are
-optional; see [Wi-Fi transfer](#wi-fi-transfer-ccapi) and
-[Geotag review](#geotag-review--automatic-event-driven-backfill).
-`config.example.yml` documents every key.
 
 #### 4. Install
 
 ```bash
-chmod +x install.sh
 sudo ./install.sh
 ```
 
 This will:
-- Copy the sync script to your configured `script_dir`
+- Copy the sync script to `CAMERA_SYNC_INSTALL_DIR` (`/opt/canon-camera-sync`)
 - Generate and install the udev rule to `/etc/udev/rules.d/`
 - Generate and install the USB sync service to `/etc/systemd/system/`
-- If `camera_mac` is set, also install the Wi-Fi watcher, the Wi-Fi sync service
-  and its backstop timer, and enable the watcher and the timer
+- If `CAMERA_SYNC_MAC` is set, also install the Wi-Fi watcher, the Wi-Fi sync
+  service and its backstop timer, and enable the watcher and the timer; if it
+  is not, remove them should an earlier install have put them in place
 - Create the destination directory, its `.geo/` state directory, and the
   [metrics](#monitoring-optional) directory
 - Reload udev rules and systemd
@@ -193,29 +168,87 @@ This will:
 
 ```bash
 # Manual test (camera must be connected via USB)
-# Replace /opt/canon-camera-sync with the script_dir value from your config.yml
 sudo /opt/canon-camera-sync/camera-sync.sh
 
 # Or watch logs in real-time, then plug in the camera
 journalctl -u canon-camera-sync.service -f
 ```
 
+---
+
+## Configuration
+
+Every setting is an environment variable named `CAMERA_SYNC_*`, and they all
+live in one file: `/etc/canon-camera-sync/config.env`. The sync script, the
+Wi-Fi watcher, the installer and the uninstaller all read it from there.
+[`config.env.example`](config.env.example) documents every setting; three are
+required:
+
+```bash
+CAMERA_SYNC_DEST_DIR=/home/youruser/Pictures/Canon
+CAMERA_SYNC_OWNER_USER=youruser
+CAMERA_SYNC_USB_PRODUCT_ID=32f9
+```
+
+| Setting | Default | Description |
+|---|---|---|
+| `CAMERA_SYNC_DEST_DIR` | — | Where to save photos. Absolute path, no spaces |
+| `CAMERA_SYNC_OWNER_USER` | — | Linux user that owns the downloaded files |
+| `CAMERA_SYNC_OWNER_GROUP` | the owner's primary group | Group for the downloaded files |
+| `CAMERA_SYNC_USB_PRODUCT_ID` | — | USB product ID from `lsusb` (camera-model-specific) |
+| `CAMERA_SYNC_USB_VENDOR_ID` | `04a9` (Canon) | USB vendor ID from `lsusb` |
+| `CAMERA_SYNC_DETECT_NAME` | `canon` | Brand name `gphoto2 --auto-detect` must report |
+| `CAMERA_SYNC_USB_DELAY_SECONDS` | `5` | Seconds to wait after USB connect before syncing |
+| `CAMERA_SYNC_INSTALL_DIR` | `/opt/canon-camera-sync` | Where the scripts are installed |
+| `CAMERA_SYNC_METRICS_DIR` | `/var/lib/node_exporter/textfile_collector` | See [Monitoring](#monitoring-optional) |
+
+The Wi-Fi settings (`CAMERA_SYNC_MAC`, `CAMERA_SYNC_TRANSPORT`,
+`CAMERA_SYNC_CCAPI_*`) and the geotag review's (`CAMERA_SYNC_GEO*`) are
+optional; see [Wi-Fi transfer](#wi-fi-transfer-ccapi) and
+[Geotag review](#geotag-review--automatic-event-driven-backfill).
+
+**Format.** One `NAME=value` per line; lines starting with `#` are comments, an
+empty value means the default, and a name given twice takes the later value.
+The file is read as data, never run as a shell script, so nothing in it is
+expanded. Wrap a value in single quotes if it contains spaces or a `#`. The
+installer keeps the file owned and readable by root only, since it can hold the
+CCAPI password.
+
+**The environment wins.** A setting already present in the environment
+overrides the file, so any of them can be changed for a single run:
+
+```bash
+sudo env CAMERA_SYNC_TRANSPORT=usb /opt/canon-camera-sync/camera-sync.sh
+```
+
+For a manual run, `CAMERA_SYNC_CONFIG` can name a different file to read
+instead, which is handy for trying settings out; the installer and the systemd
+units always use `/etc/canon-camera-sync/config.env`.
+
 ### Changing settings later
 
-`install.sh` reads `config.yml` from the checkout it runs in and copies it to
-`script_dir`, so edit the checkout's copy and re-run `sudo ./install.sh` from
-there. Quick Install's checkout is temporary; if it is gone, clone the repository
-and start from the installed config:
+Edit the file, and the next sync picks up the change:
+
+```bash
+sudoedit /etc/canon-camera-sync/config.env
+```
+
+Settings marked `[install]` in the file are written into the udev rule and the
+systemd units, so they take effect only when the installer runs again: the
+destination, the USB IDs and delay, the camera MAC, and the install and metrics
+directories. Either run the Quick Install command again, which opens the
+existing file for review rather than replacing it, or run the installer from a
+checkout:
 
 ```bash
 git clone https://github.com/polymons/canon-camera-sync.git
 cd canon-camera-sync
-sudo cat /opt/canon-camera-sync/config.yml > config.yml   # then edit it
 sudo ./install.sh
 ```
 
-If you changed `camera_mac`, also restart the watcher, which reads it only at
-startup: `sudo systemctl restart canon-camera-watch.service`.
+The Wi-Fi watcher reads its settings once, at startup. The installer restarts
+it; after changing only `CAMERA_SYNC_WATCH_DEBOUNCE_SECONDS`, restart it by
+hand: `sudo systemctl restart canon-camera-watch.service`.
 
 ---
 
@@ -228,9 +261,10 @@ Once installed, simply **plug in your camera via USB**. The sync starts automati
 ### Manual sync
 
 ```bash
-# Use the script_dir path from your config.yml
 sudo /opt/canon-camera-sync/camera-sync.sh
 ```
+
+Paths here assume the default `CAMERA_SYNC_INSTALL_DIR`.
 
 ### Force a re-scan of the card
 
@@ -249,7 +283,10 @@ sudo env CAMERA_SYNC_RESCAN=1 /opt/canon-camera-sync/camera-sync.sh
 ```
 
 Run it after deleting or restoring anything by hand. It compares the card
-against what is actually on disk and fetches back whatever is missing.
+against what is actually on disk and fetches back whatever is missing. Nothing
+else does: a run that goes on past that first check only for the
+[geotag review](#geotag-review--automatic-event-driven-backfill) downloads
+nothing new, so a photo deleted from the archive on purpose stays deleted.
 
 It does **not** re-download files that are still there: the second check matches
 on filename, so a rescan with nothing missing prints `All N files already exist
@@ -260,7 +297,7 @@ Deleting the state file has the same effect and is still worth knowing about, as
 it also resets what the next run considers "already synced":
 
 ```bash
-# Use the dest_base path from your config.yml
+# In your CAMERA_SYNC_DEST_DIR
 rm /your/photo/destination/.last_sync_count
 ```
 
@@ -285,7 +322,7 @@ sudo env CAMERA_SYNC_REFRESH=run CAMERA_SYNC_REFRESH_SCOPE=2026/09 \
      /opt/canon-camera-sync/camera-sync.sh
 ```
 
-`CAMERA_SYNC_REFRESH_SCOPE` is a path prefix relative to `dest_base`, so
+`CAMERA_SYNC_REFRESH_SCOPE` is a path prefix relative to `CAMERA_SYNC_DEST_DIR`, so
 `2026/09` is a month and `2026/09/IMG_7037` is one shot and its raw. It is
 required for `run` — unscoped, every file in the archive without coordinates
 would be a candidate.
@@ -301,6 +338,9 @@ What it will and will not do:
 - **Replaces only on a gain.** The card copy must have latitude and longitude
   and the local copy must have none. A copy that is no better is deleted from
   quarantine and the local file is not touched.
+- **Replaces only the same photo.** Camera file numbers repeat after a counter
+  reset or at 9999, so the name proves nothing: the card copy must carry the
+  same EXIF capture time as the archived one, or it is left alone.
 - **Never deletes your files.** Every replaced original is hard-linked into
   `.refresh/backup/<timestamp>/` before the new file is moved into place, so the
   live path never stops existing even if the run is killed mid-file.
@@ -317,7 +357,7 @@ What it will and will not do:
   a candidate; re-run the same command to continue.
 
 Downloads land in `.refresh/incoming/` and are cleared at the start of each run.
-Both directories sit inside `dest_base` on purpose: dot-prefixed so photo
+Both directories sit inside the destination on purpose: dot-prefixed so photo
 managers that skip hidden directories never index them, and inside the tree
 because the systemd unit's `ReadWritePaths=` grants write access to nothing else.
 
@@ -347,7 +387,7 @@ the 30-minute timer as a backstop. Nothing new needs to be scheduled.
 
 #### What makes it affordable
 
-A ledger at `dest_base/.geo/ledger.tsv` records what each file looked like, both
+A ledger at `.geo/ledger.tsv` in the destination records what each file looked like, both
 locally and on the card, the last time it was examined. A file whose local copy
 is unchanged and whose card-side size and timestamp are unchanged cannot have
 gained anything, and is skipped for nothing. In the steady state an event costs
@@ -381,9 +421,9 @@ empirical question, and on the M50 Mark II archive this was developed against,
 93% of stills had a GPS block with no latitude or longitude in it. A single miss therefore proves nothing — it is the
 base rate. So the ledger tracks a **premise**:
 
-- `unknown` — spend at most `geo_probe_files` (5) checks per event, no more;
+- `unknown` — spend at most `CAMERA_SYNC_GEO_PROBE_FILES` (5) checks per event, no more;
 - `proven` — something has actually been found; the full budget unlocks;
-- `disproven` — `geo_giveup` (25) checks have found nothing at all. Stop. Events
+- `disproven` — `CAMERA_SYNC_GEO_GIVEUP` (25) checks have found nothing at all. Stop. Events
   after this cost only a metadata probe, which is nearly free.
 
 A written-off premise is not a dead end. It reopens the moment there is evidence:
@@ -396,15 +436,17 @@ ever changes, the next event notices.
 
 - **Promotion goes through the same `refresh_commit`** as manual refresh mode,
   with the same guarantees: replaces only on a genuine coordinate gain, refuses
-  a card copy smaller than the local file, and hard-links the original into
-  `.refresh/backup/<timestamp>/` before anything overwrites it.
+  a card copy smaller than the local file or with a different capture time, and
+  hard-links the original into `.refresh/backup/<timestamp>/` before anything
+  overwrites it. A different photo under the same name is recognised from the
+  256 KiB sniff, before it can count as evidence either way.
 - **A 256 KiB sniff is never installed.** It answers the question; the file that
   replaces a photo is always fetched in full.
 - **It cannot fail a sync.** It runs after the state file is written and after
   the run is already recorded as a success, and every error path inside it is
   non-fatal. A run that aborted collecting new photos never reaches it at all.
 - **Files the camera no longer holds are reported, not attempted.** They are
-  counted, and listed one path per line in `dest_base/.geo/unreachable.txt` at
+  counted, and listed one path per line in `.geo/unreachable.txt` at
   the end of each completed pass. Only a recorded GPS track can fix those, and
   that file is the input list for doing it.
 - **Budgets bound every event** and the ledger is the resume point, so a large
@@ -412,41 +454,43 @@ ever changes, the next event notices.
 
 #### Configuration
 
-Every key is optional; the defaults below apply if it is absent. Each also has a
-`CAMERA_SYNC_GEO_*` environment override.
-
-```yaml
-geo_review: auto              # auto | off | force
-geo_budget_files_usb: 150     # a cable connect is deliberate, so it gets more
-geo_budget_files_ccapi: 400   # with Range: 400 x 256 KiB = 100 MB per event
-geo_budget_files_ccapi_full: 20   # without Range, every check is a whole file
-geo_budget_seconds_usb: 900
-geo_budget_seconds_ccapi: 300
-geo_probe_files: 5            # checks per event while the premise is unknown
-geo_giveup: 25                # checks with no result before writing it off
-geo_rearm_probe_files: 25     # metadata probes per event while written off
-geo_rearm_kb_threshold: 3     # changed whole-KB sizes that reopen it (USB)
-geo_min_interval_seconds: 3600
-geo_range_recheck_days: 30
-geo_ledger_max_rows: 20000
-geo_show_info_batch: 1        # 0 if --show-info misbehaves on your firmware
-```
-
-`CAMERA_SYNC_GEO` overrides `geo_review` and adds three operator verbs:
+Every setting is optional; the defaults below apply while it is unset. Like any
+other setting, each can go in the config file or be set for a single run.
 
 ```bash
-# What would this event look at, and why? Fetches nothing, writes nothing.
+CAMERA_SYNC_GEO=auto                           # auto | off | force
+CAMERA_SYNC_GEO_BUDGET_FILES_USB=150           # a cable connect is deliberate, so it gets more
+CAMERA_SYNC_GEO_BUDGET_FILES_CCAPI=400         # with Range: 400 x 256 KiB = 100 MB per event
+CAMERA_SYNC_GEO_BUDGET_FILES_CCAPI_FULL=20     # without Range, every check is a whole file
+CAMERA_SYNC_GEO_BUDGET_SECONDS_USB=900
+CAMERA_SYNC_GEO_BUDGET_SECONDS_CCAPI=300
+CAMERA_SYNC_GEO_PROBE_FILES=5                  # checks per event while the premise is unknown
+CAMERA_SYNC_GEO_GIVEUP=25                      # checks with no result before writing it off
+CAMERA_SYNC_GEO_REARM_PROBE_FILES=25           # metadata probes per event while written off
+CAMERA_SYNC_GEO_REARM_KB_THRESHOLD=3           # changed whole-KB sizes that reopen it (USB)
+CAMERA_SYNC_GEO_MIN_INTERVAL_SECONDS=3600
+CAMERA_SYNC_GEO_RANGE_RECHECK_DAYS=30
+CAMERA_SYNC_GEO_SHOW_INFO_BATCH=1              # 0 if --show-info misbehaves on your firmware
+```
+
+Set for a single run, `CAMERA_SYNC_GEO` also takes three operator verbs:
+
+```bash
+# What would this event download and look at, and why? Reads the card listing
+# and the archive; downloads nothing and writes nothing, metrics included.
 sudo env CAMERA_SYNC_GEO=plan /opt/canon-camera-sync/camera-sync.sh
 
-# Where does the archive stand? Touches neither the camera nor the archive.
+# Where did the archive stand after the last review? Reads only the ledger, so
+# it answers with the camera off; writes nothing.
 sudo env CAMERA_SYNC_GEO=status /opt/canon-camera-sync/camera-sync.sh
 
 # Reopen a written-off premise and make every settled file a candidate again.
 sudo env CAMERA_SYNC_GEO=rearm /opt/canon-camera-sync/camera-sync.sh
 ```
 
-To start completely over, delete `dest_base/.geo/ledger.tsv`. Rebuilding it costs
-budget, never data.
+The ledger holds one row per still in the archive and drops a row once its
+file leaves the archive. To start completely over, delete `.geo/ledger.tsv` in
+the destination. Rebuilding it costs budget, never data.
 
 #### Monitoring
 
@@ -531,18 +575,20 @@ To reconnect later: **MENU → Wi-Fi settings → Camera Control API → Connect
 ### Step 3 — Point the sync at the camera
 
 Find the camera's Wi-Fi MAC under **MENU → Wi-Fi settings → MAC address**, and
-put it in `config.yml`:
+put it in the config file (`sudoedit /etc/canon-camera-sync/config.env`):
 
-```yaml
-camera_mac: "AA:BB:CC:DD:EE:FF"    # yours; dashes or colons, either is fine
-ccapi_port: 8080                   # only if you changed it on the camera
-ccapi_user: ""                     # only if you registered an account
-ccapi_password: ""
+```bash
+CAMERA_SYNC_MAC=AA:BB:CC:DD:EE:FF        # yours; dashes or colons, either is fine
+#CAMERA_SYNC_CCAPI_PORT=8080             # only if you changed it on the camera
+#CAMERA_SYNC_CCAPI_USER=                 # only if you registered an account
+#CAMERA_SYNC_CCAPI_PASSWORD=
 ```
 
-Then re-run `sudo ./install.sh` (see
-[Changing settings later](#changing-settings-later)): with `camera_mac` set it
-also installs and enables the Wi-Fi units described under
+Wrap the password in single quotes if it contains spaces or a `#`.
+
+Then re-run the installer (see
+[Changing settings later](#changing-settings-later)): with `CAMERA_SYNC_MAC` set
+it also installs and enables the Wi-Fi units described under
 [Triggering](#triggering).
 
 That is the whole configuration. The address is resolved from the ARP table on
@@ -552,15 +598,15 @@ is not cached yet, the script sweeps your local subnet once to find it.
 **Transport selection is automatic.** USB is preferred whenever the camera is
 plugged in — it is faster and needs no camera-side setup — and Wi-Fi is used
 when it is not. Nothing needs changing when you switch between the two. Set
-`transport` explicitly only to pin one:
+`CAMERA_SYNC_TRANSPORT` only to pin one:
 
 | Value | Behaviour |
 |---|---|
-| `auto` | USB if connected, otherwise Wi-Fi (default; also what an absent key means) |
+| `auto` | USB if connected, otherwise Wi-Fi (the default) |
 | `usb` | USB only, never fall back to the network |
 | `ccapi` | Network only, even if the camera is also plugged in |
 
-With no `camera_mac` set, the Wi-Fi path is skipped entirely and `auto` behaves
+With no `CAMERA_SYNC_MAC` set, the Wi-Fi path is skipped entirely and `auto` behaves
 exactly like `usb`.
 
 ### Step 4 — Check it before a long transfer
@@ -589,15 +635,20 @@ the network. `canon-camera-watch.service` listens for that and starts a sync
 within seconds, so nothing has to poll.
 
 `install.sh` installs and enables the watcher and the backstop timer below
-whenever `camera_mac` is set. To check they are running:
+whenever `CAMERA_SYNC_MAC` is set, and removes them when it is cleared. To check
+they are running:
 
 ```bash
 systemctl status canon-camera-watch.service canon-camera-sync-wifi.timer
 ```
 
 The watcher identifies the camera by the MAC embedded in its UPnP UUID, read
-from the same `camera_mac` in `config.yml`, and debounces the burst of
-announcements a camera sends on power-on so one switch-on produces one sync.
+from the same `CAMERA_SYNC_MAC` setting the sync uses, and debounces the burst of
+announcements a camera sends on power-on so one switch-on produces one sync. The
+debounce starts only once systemd has accepted the sync, so a failed start is
+retried on the camera's next announcement. The watcher renews its multicast
+membership every 10 minutes, so it keeps hearing the camera after a network
+interface restarts or the default route moves.
 
 The timer is a **safety net**, not the main trigger: it re-checks every 30
 minutes in case an announcement was lost (multicast is not reliable), cannot
@@ -606,8 +657,10 @@ success rather than a failed unit. Combined with the camera's **Auto connect**,
 switching the camera on is all that is needed for a sync to happen.
 
 Discovery itself is announcement-driven too: the script asks over SSDP first —
-one multicast packet, answered by the camera with its own address — and only
-falls back to the ARP table and a subnet sweep if that goes unanswered.
+one multicast packet, answered by the camera with its own address — then
+checks the ARP table, then tries the address the watcher last saw the camera
+announce itself from, used only if the ARP table ties it to the camera's MAC.
+A run started by hand also sweeps the subnet as a last resort.
 
 ### How files are filed
 
@@ -636,13 +689,15 @@ If that directory does not exist, or is not writable, **metrics are silently
 skipped and the sync behaves exactly as it would without them**. Nothing here is
 required — the script has no dependency on a monitoring stack.
 
-`install.sh` creates the directory. To put it elsewhere, or to disable metrics
-for one run, set `CANON_SYNC_METRICS_DIR`:
+`install.sh` creates the directory. To put it elsewhere, set
+`CAMERA_SYNC_METRICS_DIR` in the config file and re-run the installer, which
+also grants the units write access to the new path. To redirect or disable
+metrics for one manual run, set it in the environment:
 
 ```bash
 sudo mkdir -p /tmp/metrics   # the directory must already exist
-sudo env CANON_SYNC_METRICS_DIR=/tmp/metrics /opt/canon-camera-sync/camera-sync.sh   # write there instead
-sudo env CANON_SYNC_METRICS_DIR=/nonexistent /opt/canon-camera-sync/camera-sync.sh   # no metrics at all
+sudo env CAMERA_SYNC_METRICS_DIR=/tmp/metrics /opt/canon-camera-sync/camera-sync.sh   # write there instead
+sudo env CAMERA_SYNC_METRICS_DIR=/nonexistent /opt/canon-camera-sync/camera-sync.sh   # no metrics at all
 ```
 
 `DRY_RUN=1` and `CAMERA_SYNC_REFRESH` never write metrics, so neither a dry
@@ -690,19 +745,24 @@ any visible symptom.
 ## Uninstalling
 
 ```bash
-chmod +x uninstall.sh
 sudo ./uninstall.sh
 ```
 
-This removes the udev rule, the USB sync service and the installed script
-directory. Your photos and the `dest_base` state files are left in place.
+This stops and removes the udev rule, the USB and Wi-Fi units, the installed
+scripts and the metrics file. Your photos, their state files and the config
+file are left in place; `sudo rm -r /etc/canon-camera-sync` removes the config
+too.
 
 ## Tests
 
 ```bash
 ./tests/run.sh                 # everything that needs no camera
-./tests/run.sh --with-archive  # also runs the GPS parser over every still in your dest_base
+sudo ./tests/run.sh --with-archive  # also runs the GPS parser over every still in CAMERA_SYNC_DEST_DIR
 ```
+
+`--with-archive` reads the destination from the config file, which is readable
+by root only; setting `CAMERA_SYNC_DEST_DIR` in the environment instead lets it
+run without sudo.
 
 The suite is plain bash with no framework. The camera-facing tests use the
 script's own offline seam, so the geotag review runs end to end — budgets,
@@ -715,16 +775,17 @@ promotion, backups, ledger and metrics — without a camera attached.
 | File | Purpose |
 |------|---------|
 | `camera-sync.sh` | Main sync script — detects camera, downloads new files, sets ownership |
-| `config.example.yml` | Example configuration (with comments) — copy to `config.yml` and edit |
+| `config.env.example` | Every setting, with comments and defaults — the installer copies it to `/etc/canon-camera-sync/config.env` |
+| `load-config.sh` | Reads the config file and the environment; shared by the sync script and both installers |
 | `setup.sh` | One-command bootstrap — downloads, configures, and installs everything |
-| `install.sh` | Installer — reads config, generates udev rule + systemd service, installs everything |
-| `uninstall.sh` | Uninstaller — removes installed files and reloads system daemons |
+| `install.sh` | Installer — creates the config file on first run, then generates the udev rule and systemd units and installs everything |
+| `uninstall.sh` | Uninstaller — stops and removes the units, rule, scripts and metrics file; keeps photos and config |
 | `99-camera-sync.rules` | Template udev rule (reference; `install.sh` generates the actual installed rule) |
 | `camera-sync.service` | Template systemd service (reference; `install.sh` generates the actual installed service) |
-| `camera-sync-wifi.service` | Template systemd service for the Wi-Fi (CCAPI) transport; installed when `camera_mac` is set |
-| `camera-sync-wifi.timer` | Backstop timer that re-checks for the camera every 30 min in case an announcement was missed; installed and enabled when `camera_mac` is set |
+| `camera-sync-wifi.service` | Template systemd service for the Wi-Fi (CCAPI) transport; installed when `CAMERA_SYNC_MAC` is set |
+| `camera-sync-wifi.timer` | Backstop timer that re-checks for the camera every 30 min in case an announcement was missed; installed and enabled when `CAMERA_SYNC_MAC` is set |
 | `canon-camera-watch.py` | SSDP listener — starts a sync when the camera announces itself on the network |
-| `canon-camera-watch.service` | Template systemd unit for the listener above; installed and enabled when `camera_mac` is set |
+| `canon-camera-watch.service` | Template systemd unit for the listener above; installed and enabled when `CAMERA_SYNC_MAC` is set |
 | `tests/run.sh` | Test suite — see [Tests](#tests) |
 
 ---
@@ -739,7 +800,7 @@ Tool — see [Step 1](#step-1--activate-ccapi-on-the-camera-one-time).
 ### Wi-Fi: the camera is on the network but nothing answers
 
 Check the camera shows **[Wi-Fi on]** for Camera Control API rather than sitting
-in the menu, and that `ccapi_port` matches the **Port No.** on its Camera Control
+in the menu, and that `CAMERA_SYNC_CCAPI_PORT` matches the **Port No.** on its Camera Control
 API screen. Then try the API directly:
 
 ```bash

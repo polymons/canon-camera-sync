@@ -1,5 +1,5 @@
-# ─── User configuration (contains local paths and usernames — never commit) ────
-config.yml
+# ─── User configuration (local paths, usernames, CCAPI password — never commit) ─
+config.env
 
 # ─── Environment / secrets ────────────────────────────────────────────────────
 .env
@@ -29,6 +29,7 @@ gphoto2-debug.log
 *.log
 
 # ─── Temporary / build artifacts ──────────────────────────────────────────────
+__pycache__/
 *.tmp
 *.bak
 *.orig
